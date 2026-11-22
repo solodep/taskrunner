@@ -13,6 +13,7 @@ import (
 const DefaultLease = 15 * time.Second
 
 var ErrOwnershipLost = errors.New("ownership lost")
+var ErrResultConflict = errors.New("result conflict")
 
 type Task struct {
 	ID      string

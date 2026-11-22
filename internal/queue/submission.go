@@ -1,0 +1,113 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"taskrunner/internal/orders"
+)
+
+const DatasetID = "orders-demo"
+const DatasetVersion = "v1"
+
+var ErrInputConflict = errors.New("task id input conflict")
+var ErrUnknownDataset = errors.New("unknown dataset")
+
+type Snapshot struct {
+	ID             string         `json:"id"`
+	DatasetID      string         `json:"dataset_id"`
+	DatasetVersion string         `json:"dataset_version"`
+	Status         string         `json:"status"`
+	Attempt        int            `json:"attempt"`
+	Result         *orders.Result `json:"result,omitempty"`
+	Failure        *string        `json:"failure,omitempty"`
+}
+
+type rowReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+const lookupSQL = `SELECT t.id::text, t.status, t.attempt, r.order_count, r.total_kopecks,
+      CASE WHEN t.status = 'failed' THEN (SELECT detail FROM task_events e WHERE e.task_id = t.id
+        AND e.event_type = 'failed' ORDER BY event_id DESC LIMIT 1) END
+      FROM tasks t LEFT JOIN results r ON r.task_id = t.id WHERE t.id = $1`
+
+func Lookup(ctx context.Context, db rowReader, id string) (Snapshot, error) {
+	var s Snapshot
+	var count, total *int64
+	err := db.QueryRow(ctx, lookupSQL, id).
+		Scan(&s.ID, &s.Status, &s.Attempt, &count, &total, &s.Failure)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// В текущей схеме поддерживается только orders-v1.
+	s.DatasetID, s.DatasetVersion = DatasetID, DatasetVersion
+	if count != nil {
+		s.Result = &orders.Result{Count: *count, TotalKopecks: *total}
+	}
+	return s, nil
+}
+
+func Submit(ctx context.Context, db *pgxpool.Pool, id, dataset, version string) (Snapshot, bool, error) {
+	const maxAttempts = 6
+	for attempt := 1; ; attempt++ {
+		s, created, err := submitOnce(ctx, db, id, dataset, version)
+		var server *pgconn.PgError
+		if attempt == maxAttempts || !errors.As(err, &server) || server.Code != "40001" {
+			return s, created, err
+		}
+		// Ошибка 40001 - чистый откат, делаем небольшую паузу с джиттером перед повтором.
+		delay := 10 * time.Millisecond << (attempt - 1)
+		select {
+		case <-ctx.Done():
+			return Snapshot{}, false, ctx.Err()
+		case <-time.After(delay + rand.N(delay)):
+		}
+	}
+}
+
+func submitOnce(ctx context.Context, db *pgxpool.Pool, id, dataset, version string) (Snapshot, bool, error) {
+	// Сначала пробуем прочитать уже существующую задачу без транзакции записи.
+	s, err := Lookup(ctx, db, id)
+	if err == nil {
+		if dataset != s.DatasetID || version != s.DatasetVersion {
+			return Snapshot{}, false, ErrInputConflict
+		}
+		return s, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Snapshot{}, false, err
+	}
+	if dataset != DatasetID || version != DatasetVersion {
+		return Snapshot{}, false, ErrUnknownDataset
+	}
+
+	// Задача и событие created пишутся одним запросом; при гонке с другим POST делаем повторный Lookup.
+	err = db.QueryRow(ctx, `WITH added AS (
+			INSERT INTO tasks(id) VALUES ($1) ON CONFLICT (id) DO NOTHING
+			RETURNING id, status, attempt
+		), logged AS (
+			INSERT INTO task_events(task_id, event_type, attempt) SELECT id, 'created', 0 FROM added
+		)
+		SELECT id::text, status, attempt FROM added`, id).Scan(&s.ID, &s.Status, &s.Attempt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		s, err = Lookup(ctx, db, id)
+		if err != nil {
+			return Snapshot{}, false, err
+		}
+		if dataset != s.DatasetID || version != s.DatasetVersion {
+			return Snapshot{}, false, ErrInputConflict
+		}
+		return s, false, nil
+	}
+	if err != nil {
+		return Snapshot{}, false, err
+	}
+	s.DatasetID, s.DatasetVersion = dataset, version
+	return s, true, nil
+}
