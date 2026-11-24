@@ -28,8 +28,8 @@ func Claim(ctx context.Context, db TransactionStarter, worker string, lease time
 func claimNext(ctx context.Context, tx pgx.Tx, worker string, lease time.Duration) (*Task, error) {
 	_, err := tx.Exec(ctx, `WITH exhausted AS (
             SELECT id, worker_id FROM tasks WHERE status = 'running' AND attempt = max_attempts
-                AND lease_until <= now()
-            ORDER BY lease_until, id LIMIT 16 FOR UPDATE
+                AND lease_until <= clock_timestamp()
+            ORDER BY lease_until, id LIMIT 16 FOR UPDATE SKIP LOCKED
         ), closed AS (
             UPDATE tasks t SET status = 'failed', worker_id = NULL, lease_until = NULL
             FROM exhausted e WHERE t.id = e.id RETURNING t.id, t.attempt, e.worker_id
@@ -44,15 +44,15 @@ func claimNext(ctx context.Context, tx pgx.Tx, worker string, lease time.Duratio
 	err = tx.QueryRow(ctx, `WITH candidate AS (
             SELECT id, attempt + 1 AS next_attempt FROM tasks
             WHERE attempt < max_attempts
-                AND (status = 'queued' OR (status = 'running' AND lease_until <= now()))
-            ORDER BY created_at, id LIMIT 1 FOR UPDATE
+                AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
+            ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         ), grant_event AS (
             INSERT INTO task_events(task_id, event_type, attempt, worker_id)
             SELECT id, 'claimed', next_attempt, $1 FROM candidate
             RETURNING task_id, attempt
         )
         UPDATE tasks t SET status = 'running', worker_id = $1, attempt = e.attempt,
-            lease_until = now() + $2::bigint * interval '1 microsecond'
+            lease_until = clock_timestamp() + $2::bigint * interval '1 microsecond'
         FROM grant_event e WHERE t.id = e.task_id RETURNING t.id::text, t.dataset, t.attempt`,
 		worker, lease.Microseconds()).Scan(&task.ID, &task.Dataset, &task.Attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
