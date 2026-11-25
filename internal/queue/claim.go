@@ -17,7 +17,7 @@ func Claim(ctx context.Context, db TransactionStarter, worker string, lease time
 		return nil, errors.New("lease < 1us")
 	}
 	var claimed *Task
-	err := runQueueTx(ctx, db, func(tx pgx.Tx) error {
+	err := retryTx(ctx, db, 3, func(tx pgx.Tx) error {
 		var err error
 		claimed, err = claimNext(ctx, tx, worker, lease)
 		return err
@@ -43,8 +43,8 @@ func claimNext(ctx context.Context, tx pgx.Tx, worker string, lease time.Duratio
 	task := Task{Worker: worker, RenewBy: time.Now().Add(lease)}
 	err = tx.QueryRow(ctx, `WITH candidate AS (
             SELECT id, attempt + 1 AS next_attempt FROM tasks
-            WHERE attempt < max_attempts
-                AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
+            WHERE status IN ('queued', 'running') AND attempt < max_attempts
+                AND (status = 'queued' OR lease_until <= clock_timestamp())
             ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         ), grant_event AS (
             INSERT INTO task_events(task_id, event_type, attempt, worker_id)
