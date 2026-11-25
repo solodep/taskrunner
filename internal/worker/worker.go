@@ -66,7 +66,6 @@ func Run(ctx context.Context, once bool, lease time.Duration, compute ComputeFun
 			return ctx.Err()
 		}
 		if task == nil {
-			log.Printf("worker %s: queue empty", workerID)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
