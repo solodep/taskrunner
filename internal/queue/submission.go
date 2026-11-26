@@ -37,6 +37,14 @@ const lookupSQL = `SELECT t.id::text, t.status, t.attempt, r.order_count, r.tota
         AND e.event_type = 'failed' ORDER BY event_id DESC LIMIT 1) END
       FROM tasks t LEFT JOIN results r ON r.task_id = t.id WHERE t.id = $1`
 
+func SubmissionReady(ctx context.Context, db *pgxpool.Pool) (bool, error) {
+	if _, err := db.Exec(ctx, lookupSQL+" LIMIT 0", nil); err != nil {
+		return false, err
+	}
+	var writable bool
+	err := db.QueryRow(ctx, `SELECT NOT current_setting('transaction_read_only')::boolean`).Scan(&writable)
+	return writable, err
+}
 func Lookup(ctx context.Context, db rowReader, id string) (Snapshot, error) {
 	var s Snapshot
 	var count, total *int64
