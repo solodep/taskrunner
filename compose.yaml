@@ -1,0 +1,46 @@
+name: coursework-taskrunner
+x-app: &app
+  image: coursework-taskrunner:local
+  build: .
+  restart: on-failure
+  environment:
+    DATABASE_URL: postgres://runner:${POSTGRES_PASSWORD:-local_demo}@db:5432/tasks?sslmode=disable
+  depends_on:
+    db:
+      condition: service_healthy
+services:
+  api:
+    <<: *app
+    stop_grace_period: 25s
+    command: ["/api", "-addr", ":8080"]
+    healthcheck:
+      test: ["CMD", "/api", "-check-ready"]
+      interval: 3s
+      timeout: 3s
+      start_period: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:18080:8080"
+  worker:
+    <<: *app
+    command: ["/worker"]
+  db:
+    image: postgres:16-alpine
+    restart: on-failure
+    stop_grace_period: 60s
+    environment:
+      POSTGRES_DB: tasks
+      POSTGRES_USER: runner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_demo}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - taskdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "runner", "-d", "tasks"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+volumes:
+  taskdata:
