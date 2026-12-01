@@ -48,6 +48,16 @@ func TestScenarioActor(t *testing.T) {
 			} else {
 				reply = "claimed"
 			}
+		case "submit", "conflict":
+			version := queue.DatasetVersion
+			if command == "conflict" {
+				version = "other"
+			}
+			var created bool
+			_, created, err = queue.Submit(ctx, db, scenarioSubmissionID, queue.DatasetID, version)
+			if created {
+				reply = "created"
+			}
 		case "renew":
 			if task == nil {
 				t.Fatal("renew without task")
