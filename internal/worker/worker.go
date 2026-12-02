@@ -14,13 +14,20 @@ import (
 	"taskrunner/internal/queue"
 )
 
-const pollInterval = 300 * time.Millisecond
+const DefaultPollInterval = 300 * time.Millisecond
 
 type ComputeFunc func(context.Context, string) (orders.Result, error)
 
 func Run(ctx context.Context, once bool, lease time.Duration, compute ComputeFunc) error {
+	return RunWithPollInterval(ctx, once, lease, DefaultPollInterval, compute)
+}
+
+func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval time.Duration, compute ComputeFunc) error {
 	if lease < time.Millisecond {
 		return errors.New("lease < 1ms")
+	}
+	if pollInterval <= 0 {
+		return errors.New("poll interval <= 0")
 	}
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
@@ -90,10 +97,14 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 	defer func() { cancel(); <-done }()
 
 	interval := lease / 3
-	if interval <= 0 {
-		interval = time.Microsecond
+	renewBy := task.RenewBy
+	next := time.Now().Add(interval)
+	if !renewBy.IsZero() {
+		if due := renewBy.Add(-2 * interval); due.Before(next) {
+			next = due
+		}
 	}
-	heartbeat := time.NewTimer(interval)
+	heartbeat := time.NewTimer(max(0, time.Until(next)))
 	defer heartbeat.Stop()
 
 	missedRenewal := false
@@ -105,8 +116,38 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return queue.Finish(ctx, db, task, result, computeErr)
+			finishCtx, stopFinish := context.WithCancel(ctx)
+			hbDone := make(chan struct{})
+			go func() {
+				defer close(hbDone)
+				for {
+					select {
+					case <-finishCtx.Done():
+						return
+					case <-heartbeat.C:
+						started := time.Now()
+						renewCtx, stop := context.WithTimeout(finishCtx, min(interval, 5*time.Second))
+						err := queue.Renew(renewCtx, db, task, lease)
+						stop()
+						if err != nil {
+							if finishCtx.Err() != nil || !queue.TemporaryDBError(err) {
+								return
+							}
+							next = nextRetryAt(next, interval, renewBy)
+						} else {
+							renewBy = started.Add(lease)
+							next = started.Add(interval)
+						}
+						heartbeat.Reset(max(0, time.Until(next)))
+					}
+				}
+			}()
+			err := queue.Finish(ctx, db, task, result, computeErr)
+			stopFinish()
+			<-hbDone
+			return err
 		case <-heartbeat.C:
+			started := time.Now()
 			renewCtx, stop := context.WithTimeout(ctx, min(interval, 5*time.Second))
 			err := queue.Renew(renewCtx, db, task, lease)
 			stop()
@@ -115,11 +156,31 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 					return err
 				}
 				missedRenewal = true
+				next = nextRetryAt(next, interval, renewBy)
 				log.Printf("worker %s task %s attempt %d renew err: %v", task.Worker, task.ID, task.Attempt, err)
 			} else {
 				missedRenewal = false
+				renewBy = started.Add(lease)
+				next = started.Add(interval)
 			}
-			heartbeat.Reset(interval)
+			heartbeat.Reset(max(0, time.Until(next)))
 		}
 	}
+}
+
+func nextRetryAt(scheduled time.Time, interval time.Duration, renewBy time.Time) time.Time {
+	next := scheduled.Add(interval)
+	now := time.Now()
+	if next.After(now) {
+		return next
+	}
+	backoff := min(interval, 250*time.Millisecond)
+	if !renewBy.IsZero() {
+		rem := renewBy.Sub(now)
+		if rem <= 0 {
+			return now
+		}
+		backoff = min(backoff, rem/3)
+	}
+	return now.Add(backoff)
 }

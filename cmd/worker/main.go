@@ -17,6 +17,7 @@ import (
 func main() {
 	once := flag.Bool("once", false, "poll once and exit")
 	lease := flag.Duration("lease", queue.DefaultLease, "lease duration")
+	pollInterval := flag.Duration("poll-interval", worker.DefaultPollInterval, "empty queue poll interval")
 	delay := flag.Duration("demo-delay", 0, "delay before compute (for demo)")
 	flag.Parse()
 
@@ -44,7 +45,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := worker.Run(ctx, *once, *lease, compute); err != nil && (*once || ctx.Err() == nil) {
+	if err := worker.RunWithPollInterval(ctx, *once, *lease, *pollInterval, compute); err != nil && (*once || ctx.Err() == nil) {
 		log.Fatal(err)
 	}
 }
