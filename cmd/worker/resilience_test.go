@@ -18,14 +18,6 @@ import (
 	"taskrunner/internal/worker"
 )
 
-func insertTestTask(t *testing.T, ctx context.Context, db *pgxpool.Pool, attempts int) string {
-	t.Helper()
-	var id string
-	if err := db.QueryRow(ctx, "INSERT INTO tasks(max_attempts) VALUES ($1) RETURNING id::text", attempts).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
 func TestWorkerContinuesAfterTransientClaimError(t *testing.T) {
 	for _, code := range []string{"57P03", "53100", "53200"} {
 		t.Run(code, func(t *testing.T) {

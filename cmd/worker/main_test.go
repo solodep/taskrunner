@@ -53,10 +53,7 @@ func TestInterruptedOneShotExit(t *testing.T) {
 		t.Skip("requires sending SIGTERM to a child process")
 	}
 	ctx, db, dsn := testDB(t)
-	var id string
-	if err := db.QueryRow(ctx, "INSERT INTO tasks(max_attempts) VALUES (2) RETURNING id::text").Scan(&id); err != nil {
-		t.Fatal(err)
-	}
+	id := insertTestTask(t, ctx, db, 2)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +300,7 @@ func TestRecoverKilledWorker(t *testing.T) {
 			<-exited
 		}
 	}()
-	// Убиваем процесс уже после первого успешного продления.
+	// Убиваем процесс уже после первого успешного продления (доп. гонка есть в renew_long).
 	for {
 		var n int
 		if err := db.QueryRow(ctx, "SELECT count(*) FROM task_events WHERE event_type='renewed'").Scan(&n); err != nil {
