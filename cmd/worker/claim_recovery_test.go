@@ -397,11 +397,13 @@ func TestHeartbeatAfterDelayedGrant(t *testing.T) {
 			t.Setenv("DATABASE_URL", dsn)
 			id := insertTestTask(t, ctx, db, 1)
 			// Задерживаем COMMIT выдачи, чтобы от лиза осталось ровно tc.timeLeft.
+			// Перепривязываем lease_until после pg_sleep, чтобы скачки часов в WSL2 не роняли тест.
 			_, err := db.Exec(ctx, `CREATE FUNCTION delay_grant_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 				DECLARE deadline timestamptz;
 				BEGIN
 					SELECT lease_until INTO STRICT deadline FROM tasks WHERE id=NEW.task_id;
 					PERFORM pg_sleep(greatest(0,extract(epoch FROM deadline-clock_timestamp()-TG_ARGV[0]::interval))::float8);
+					UPDATE tasks SET lease_until = clock_timestamp() + TG_ARGV[0]::interval WHERE id=NEW.task_id;
 					RETURN NULL;
 				END $$;
 				CREATE CONSTRAINT TRIGGER delayed_grant AFTER INSERT ON task_events
