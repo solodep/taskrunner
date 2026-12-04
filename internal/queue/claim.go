@@ -84,9 +84,10 @@ func confirmedClaim(ctx context.Context, tx pgx.Tx, task Task, eventID int64) (b
 }
 
 func claimNext(ctx context.Context, tx pgx.Tx, worker string, lease time.Duration, eventID *int64) (*Task, error) {
+	// statement_timestamp() стабилен на время запроса, поэтому планировщик использует индекс по lease_until.
 	_, err := tx.Exec(ctx, `WITH exhausted AS (
             SELECT id, worker_id FROM tasks WHERE status = 'running' AND attempt = max_attempts
-                AND lease_until <= clock_timestamp()
+                AND lease_until <= statement_timestamp()
             ORDER BY lease_until, id LIMIT 16 FOR UPDATE SKIP LOCKED
         ), closed AS (
             UPDATE tasks t SET status = 'failed', worker_id = NULL, lease_until = NULL

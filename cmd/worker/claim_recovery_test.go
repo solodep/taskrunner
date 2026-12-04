@@ -494,3 +494,54 @@ func TestRenewExpiresWritingJournal(t *testing.T) {
 		t.Fatalf("replacement: %v %v", b, err)
 	}
 }
+
+func TestExpirySweepSkipsLockedAndLiveAttempts(t *testing.T) {
+	ctx, db, _ := testDB(t)
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// Все просроченные дедлайны позже старта этой транзакции, но раньше первого sweep;
+	// при transaction_timestamp() они бы вообще не попали в выборку.
+	_, err = db.Exec(ctx, `INSERT INTO tasks(status,attempt,max_attempts,worker_id,lease_until)
+		SELECT 'running',1,1,'old',statement_timestamp() FROM generate_series(1,20);
+		INSERT INTO tasks(status,attempt,max_attempts,worker_id,lease_until)
+		VALUES ('running',1,1,'live',statement_timestamp()+interval '1 hour')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer lock.Rollback(ctx)
+	if _, err := lock.Exec(ctx, "SELECT id FROM tasks WHERE worker_id='old' ORDER BY id LIMIT 1 FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{16, 19, 20} {
+		if want == 20 {
+			if err := lock.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if task, err := queue.Claim(ctx, tx, "poller", time.Minute); err != nil || task != nil {
+			t.Fatalf("unexpected grant: %v err=%v", task, err)
+		}
+		var failures, events, distinctTasks, live int
+		err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status='failed'),
+			count(*) FILTER (WHERE status='running' AND worker_id='live'),
+			(SELECT count(*) FROM task_events WHERE event_type='failed' AND worker_id='old'),
+			(SELECT count(DISTINCT task_id) FROM task_events WHERE event_type='failed')
+			FROM tasks`).Scan(&failures, &live, &events, &distinctTasks)
+		if err != nil || failures != want || events != want || distinctTasks != want || live != 1 {
+			t.Fatalf("want %d expired: states=%d events=%d distinct=%d live=%d err=%v", want, failures, events, distinctTasks, live, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

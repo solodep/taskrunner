@@ -90,6 +90,9 @@ func TestQueueValidation(t *testing.T) {
 	for _, tc := range []struct{ sql, code string }{
 		{"INSERT INTO tasks(max_attempts) VALUES(0)", "23514"},
 		{"INSERT INTO tasks(dataset) VALUES('unknown')", "23514"},
+		{"INSERT INTO tasks(status,attempt,worker_id,lease_until) VALUES('running',1,'   ',clock_timestamp())", "23514"},
+		{"INSERT INTO task_events(task_id,event_type,attempt,worker_id) SELECT id,'claimed',-1,'w' FROM tasks", "23514"},
+		{"INSERT INTO task_events(task_id,event_type,attempt,worker_id) SELECT id,'claimed',1,'  ' FROM tasks", "23514"},
 		{"INSERT INTO results(task_id,accepted_attempt,order_count,total_kopecks) SELECT id,1,1,-1 FROM tasks", "23514"},
 		{"INSERT INTO results(task_id,accepted_attempt,order_count,total_kopecks) VALUES(gen_random_uuid(),1,1,1)", "23503"},
 	} {
@@ -207,7 +210,15 @@ func TestUpgradePreservesLegacyAttempts(t *testing.T) {
 	if _, err := db.Exec(ctx, "INSERT INTO task_events(task_id,event_type,attempt,worker_id) VALUES ($1,'completed',7,'old')", completed); err != nil {
 		t.Fatal(err)
 	}
-	applyMigrations(t, ctx, db, "002_leases.sql", "003_submission.sql", "004_claim_fifo.sql")
+	applyMigrations(t, ctx, db, "002_leases.sql", "003_submission.sql", "004_claim_fifo.sql", "005_indexes_and_checks.sql")
+	// Проверяем, что повторная накатка 003 и 005 не плодит дубли ограничений.
+	applyMigrations(t, ctx, db, "003_submission.sql", "005_indexes_and_checks.sql")
+	var createdChecks int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_constraint
+		WHERE conrelid='task_events'::regclass AND contype='c'
+		AND pg_get_constraintdef(oid) LIKE '%''created''%worker_id IS NULL%'`).Scan(&createdChecks); err != nil || createdChecks != 1 {
+		t.Fatalf("duplicate created/worker_id checks=%d err=%v", createdChecks, err)
+	}
 
 	task, err := queue.Claim(ctx, db, "replacement", queue.DefaultLease)
 	if err != nil || task == nil || task.ID != retryable || task.Attempt != 3 {
