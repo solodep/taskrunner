@@ -114,5 +114,45 @@ for depth in (0, 20000):
             sql += migration_004 + "\n"
         report["samples"].append(dict(schema=version, queued=depth, **measure(sql, query)))
 
+# Отдельно замеряем поиск просроченных финальных попыток на том же прогретом кеше.
+expiry_query = compact(
+    re.search(
+        r"WITH exhausted AS \(\s*(SELECT id, worker_id FROM tasks.*?FOR UPDATE SKIP LOCKED)",
+        source,
+        re.S,
+    )[1]
+)
+cutoff = "lease_until <= statement_timestamp()"
+require(cutoff in expiry_query, "claim.go expiry cutoff mismatch")
+
+report["expiry_scan"] = []
+for live in (3, 20000):
+    sql = base_temp_table + f"""
+    INSERT INTO tasks (status, attempt, worker_id, lease_until)
+    SELECT 'running', CASE WHEN n % 4 = 1 THEN 3 ELSE 1 END, 'busy', statement_timestamp() + interval '1 hour'
+    FROM generate_series(1, {live}) n;
+    """
+    for clock in ("clock_timestamp()", "statement_timestamp()"):
+        query = expiry_query.replace(cutoff, "lease_until <= " + clock)
+        report["expiry_scan"].append(dict(live_leases=live, expired=0, cutoff=clock, **measure(sql, query)))
+
+# Сравниваем схему 004 (tasks_lease_idx) и 005 (tasks_exhausted_lease_idx) на 10 000 просроченных нефинальных попыток.
+report["expired_non_final_scan"] = []
+for schema, extra_index in (
+    ("004", ""),
+    (
+        "005",
+        "CREATE INDEX tasks_exhausted_lease_idx ON tasks (lease_until, id) WHERE status = 'running' AND attempt = max_attempts;\n",
+    ),
+):
+    sql = base_temp_table + extra_index + """
+    INSERT INTO tasks (status, attempt, max_attempts, worker_id, lease_until)
+    SELECT 'running', 1, 3, 'busy', statement_timestamp() - interval '10 seconds'
+    FROM generate_series(1, 10000) n;
+    """
+    report["expired_non_final_scan"].append(
+        dict(schema=schema, expired_non_final=10000, expired_final=0, **measure(sql, expiry_query))
+    )
+
 save_report(output_path, report)
 print(json.dumps(report))
