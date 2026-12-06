@@ -1,0 +1,3 @@
+services:
+  worker:
+    command: ["/worker", "-lease", "3s", "-demo-delay", "7s"]
