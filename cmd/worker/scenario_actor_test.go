@@ -37,6 +37,23 @@ func TestScenarioActor(t *testing.T) {
 		command := input.Text()
 		reply := "ok"
 		switch command {
+		case "basic-drain", "protected-drain":
+			err = drainComparison(ctx, db, name, command == "basic-drain")
+		case "basic-claim", "basic-reissue":
+			task, err = basicClaim(ctx, db, name, command == "basic-reissue")
+			reply = "idle"
+			if task != nil {
+				reply = "claimed"
+			}
+		case "basic-finish":
+			if task == nil {
+				t.Fatal("finish without task")
+			}
+			result, computeErr := orders.Compute(ctx, task.Dataset)
+			if computeErr != nil {
+				t.Fatal(computeErr)
+			}
+			err = basicFinish(ctx, db, *task, result)
 		case "claim", "short":
 			lease := queue.DefaultLease
 			if command == "short" {
