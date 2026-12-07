@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"net/url"
 	"strings"
 	"time"
 
@@ -33,22 +34,91 @@ type TransactionStarter interface {
 }
 
 func hasPoolMaxConns(dsn string) bool {
-	return strings.Contains(strings.ToLower(dsn), "pool_max_conns")
+	trimmed := strings.TrimSpace(dsn)
+	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			for k := range u.Query() {
+				if strings.EqualFold(k, "pool_max_conns") {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return hasKeywordOption(trimmed, "pool_max_conns")
 }
 
-// OpenPool разбирает dsn и ограничивает MaxConns сверху, если pool_max_conns не задан явно.
+func hasKeywordOption(dsn, key string) bool {
+	i := 0
+	for i < len(dsn) {
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t' || dsn[i] == '\n' || dsn[i] == '\r') {
+			i++
+		}
+		if i >= len(dsn) {
+			break
+		}
+		start := i
+		for i < len(dsn) && dsn[i] != '=' && dsn[i] != ' ' && dsn[i] != '\t' {
+			i++
+		}
+		name := dsn[start:i]
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t') {
+			i++
+		}
+		if i >= len(dsn) || dsn[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t') {
+			i++
+		}
+		if strings.EqualFold(name, key) {
+			return true
+		}
+		if i < len(dsn) && dsn[i] == '\'' {
+			i++
+			for i < len(dsn) {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					i += 2
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(dsn) && dsn[i] != ' ' && dsn[i] != '\t' && dsn[i] != '\n' && dsn[i] != '\r' {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+// OpenPool разбирает dsn и ставит defaultMaxConns, если в dsn не указан pool_max_conns.
 func OpenPool(ctx context.Context, dsn string, defaultMaxConns int32) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
-	if defaultMaxConns > 0 && !hasPoolMaxConns(dsn) && cfg.MaxConns > defaultMaxConns {
+	if defaultMaxConns > 0 && !hasPoolMaxConns(dsn) {
 		cfg.MaxConns = defaultMaxConns
 	}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
+type txOptionsStarter interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+// Явно просим READ COMMITTED, чтобы строгий уровень изоляции на сервере не ломал
+// воркеров ошибками 40001. Для вложенных pgx.Tx (savepoint) оставляем обычный Begin.
 func beginQueueTx(ctx context.Context, db TransactionStarter) (pgx.Tx, error) {
+	if starter, ok := db.(txOptionsStarter); ok {
+		return starter.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	}
 	return db.Begin(ctx)
 }
 

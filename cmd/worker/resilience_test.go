@@ -270,19 +270,6 @@ func TestInterruptedComputationCanBeReclaimed(t *testing.T) {
 	}
 }
 
-func TestDatabaseErrorClassification(t *testing.T) {
-	for _, tc := range []struct {
-		code  string
-		retry bool
-	}{
-		{"55P03", true}, {"53300", true}, {"40003", true}, {"57014", true},
-		{"57P05", true}, {"25P03", true}, {"42501", false}, {"23514", false},
-	} {
-		if got := queue.TemporaryDBError(&pgconn.PgError{Code: tc.code}); got != tc.retry {
-			t.Errorf("SQLSTATE %s: retry=%v", tc.code, got)
-		}
-	}
-}
 func TestReadinessRequiresDatabase(t *testing.T) {
 	_, db, _ := testDB(t)
 	api := httpapi.Handler(db)

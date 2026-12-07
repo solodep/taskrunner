@@ -20,14 +20,20 @@ func TemporaryDBError(err error) bool {
 	var server *pgconn.PgError
 	if errors.As(err, &server) {
 		switch server.Code {
-		case "57P05", "25P03", "57P01", "57P02", "57P03", "40001", "40003", "40P01", "55P03", "57014", "25006":
+		case "57P05", "25P03", "58030", "57P01", "57P02", "57P03", "40001", "40003", "40P01", "55P03", "57014", "25006":
 			return true
 		default:
+			// 08* - ошибки соединения, 53* - нехватка ресурсов (диск, память, лимит коннектов).
 			return strings.HasPrefix(server.Code, "08") || strings.HasPrefix(server.Code, "53")
 		}
 	}
+	// ConnectError без серверного PgError (обрыв при подключении/failover) считаем временным.
+	var connectErr *pgconn.ConnectError
+	if errors.As(err, &connectErr) {
+		return true
+	}
 	var network net.Error
-	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return errors.As(err, &network) || pgconn.SafeToRetry(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func commitOutcomeUnknown(err error) bool {
