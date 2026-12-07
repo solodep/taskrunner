@@ -5,7 +5,8 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+	mrand "math/rand/v2"
 	"os"
 	"time"
 
@@ -14,7 +15,11 @@ import (
 	"taskrunner/internal/queue"
 )
 
+// Пауза между опросами пустой очереди по умолчанию.
 const DefaultPollInterval = 300 * time.Millisecond
+
+// Время на завершение активной задачи при остановке (0 = прерываем сразу).
+const DefaultShutdownGrace time.Duration = 0
 
 type ComputeFunc func(context.Context, string) (orders.Result, error)
 
@@ -23,11 +28,22 @@ func Run(ctx context.Context, once bool, lease time.Duration, compute ComputeFun
 }
 
 func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval time.Duration, compute ComputeFunc) error {
+	return RunWithGrace(ctx, once, lease, pollInterval, DefaultShutdownGrace, compute)
+}
+
+// RunWithGrace опрашивает очередь и при отмене ctx в режиме демона дает текущей задаче до shutdownGrace.
+func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownGrace time.Duration, compute ComputeFunc) error {
 	if lease < time.Millisecond {
 		return errors.New("lease < 1ms")
 	}
 	if pollInterval <= 0 {
 		return errors.New("poll interval <= 0")
+	}
+	if shutdownGrace < 0 {
+		return errors.New("shutdown grace < 0")
+	}
+	if compute == nil {
+		return errors.New("compute is nil")
 	}
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
@@ -38,7 +54,6 @@ func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval tim
 		return err
 	}
 	defer db.Close()
-
 	id := make([]byte, 16)
 	if _, err := crand.Read(id); err != nil {
 		return err
@@ -48,11 +63,15 @@ func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval tim
 	for {
 		task, err := queue.Claim(ctx, db, workerID, lease)
 		if err == nil && task != nil {
-			err = Process(ctx, db, *task, lease, compute)
-			log.Printf("worker %s task %s attempt %d err=%v", workerID, task.ID, task.Attempt, err)
+			err = processWithGrace(ctx, once, shutdownGrace, db, *task, lease, compute)
+			slog.Info("attempt done", "worker", workerID, "task", task.ID, "attempt", task.Attempt, "err", err)
 		}
 		if once {
 			return err
+		}
+		if errors.Is(err, queue.ErrResultConflict) {
+			slog.Error("result conflict", "worker", workerID, "err", err)
+			continue
 		}
 		if err != nil && !errors.Is(err, queue.ErrOwnershipLost) {
 			if ctx.Err() != nil {
@@ -61,11 +80,12 @@ func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval tim
 			if !queue.TemporaryDBError(err) {
 				return err
 			}
-			log.Printf("worker %s db error: %v", workerID, err)
+			backoff := 500*time.Millisecond + mrand.N(time.Second)
+			slog.Warn("db error, retry", "worker", workerID, "backoff", backoff, "err", err)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Second):
+			case <-time.After(backoff):
 				continue
 			}
 		}
@@ -82,9 +102,43 @@ func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval tim
 	}
 }
 
+func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *pgxpool.Pool, task queue.Task, lease time.Duration, compute ComputeFunc) error {
+	if once || grace <= 0 {
+		return Process(ctx, db, task, lease, compute)
+	}
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	defer cancelWork()
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			slog.Info("draining active task", "task", task.ID, "grace", grace)
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-done:
+			case <-timer.C:
+				slog.Warn("grace timeout, cancel task", "task", task.ID)
+				cancelWork()
+			}
+		}
+	}()
+
+	err := Process(workCtx, db, task, lease, compute)
+	close(done)
+	return err
+}
+
+// Process выполняет задачу, продлевает лиз и фиксирует результат в БД.
 func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.Duration, compute ComputeFunc) error {
-	if lease.Microseconds() <= 0 {
-		return errors.New("lease < 1us")
+	if lease < 3*time.Microsecond {
+		return errors.New("lease < 3us")
+	}
+	if compute == nil {
+		return errors.New("compute is nil")
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -95,18 +149,17 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 		result, computeErr = compute(jobCtx, task.Dataset)
 	}()
 	defer func() { cancel(); <-done }()
-
 	interval := lease / 3
 	renewBy := task.RenewBy
 	next := time.Now().Add(interval)
 	if !renewBy.IsZero() {
+		// Оставляем запас на повторный heartbeat, если подтверждение Claim пришло с задержкой.
 		if due := renewBy.Add(-2 * interval); due.Before(next) {
 			next = due
 		}
 	}
 	heartbeat := time.NewTimer(max(0, time.Until(next)))
 	defer heartbeat.Stop()
-
 	missedRenewal := false
 	for {
 		select {
@@ -116,6 +169,7 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			// Продолжаем продлевать лиз, пока Finish ждет снятия временных блокировок в БД.
 			finishCtx, stopFinish := context.WithCancel(ctx)
 			hbDone := make(chan struct{})
 			go func() {
@@ -157,7 +211,7 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 				}
 				missedRenewal = true
 				next = nextRetryAt(next, interval, renewBy)
-				log.Printf("worker %s task %s attempt %d renew err: %v", task.Worker, task.ID, task.Attempt, err)
+				slog.Warn("renew failed", "worker", task.Worker, "task", task.ID, "attempt", task.Attempt, "err", err)
 			} else {
 				missedRenewal = false
 				renewBy = started.Add(lease)
@@ -168,6 +222,8 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 	}
 }
 
+// Считаем время следующего повтора heartbeat; если плановый слот уже в прошлом,
+// делим остаток лиза, чтобы не жечь попытки с нулевой паузой.
 func nextRetryAt(scheduled time.Time, interval time.Duration, renewBy time.Time) time.Time {
 	next := scheduled.Add(interval)
 	now := time.Now()

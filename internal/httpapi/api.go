@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"mime"
 	"net/http"
 	"regexp"
@@ -32,13 +32,13 @@ func Handler(db *pgxpool.Pool) http.Handler {
 		ready, err := queue.SubmissionReady(ctx, db)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				log.Printf("task API readiness: %v", err)
+				slog.Warn("task API readiness: db error", "err", err)
 			}
 			fail(w, http.StatusServiceUnavailable, "db unavailable")
 			return
 		}
 		if !ready {
-			log.Printf("task API readiness: not ready")
+			slog.Warn("task API readiness: not ready")
 			fail(w, http.StatusServiceUnavailable, "db unavailable")
 			return
 		}
@@ -192,10 +192,10 @@ func handleError(w http.ResponseWriter, err error) {
 	case errors.Is(err, pgx.ErrNoRows):
 		fail(w, http.StatusNotFound, "task not found")
 	case queue.TemporaryDBError(err):
-		log.Printf("api db retry error: %v", err)
+		slog.Warn("api db retry error", "err", err)
 		fail(w, http.StatusServiceUnavailable, "db unavailable")
 	default:
-		log.Printf("api db error: %v", err)
+		slog.Error("api db error", "err", err)
 		fail(w, http.StatusInternalServerError, "db error")
 	}
 }
@@ -208,6 +208,6 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(value); err != nil && !errors.Is(err, http.ErrBodyNotAllowed) {
-		log.Printf("write resp failed: %v", err)
+		slog.Warn("write resp failed", "err", err)
 	}
 }

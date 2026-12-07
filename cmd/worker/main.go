@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
-	"log"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,17 +17,25 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("worker failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	once := flag.Bool("once", false, "poll once and exit")
 	lease := flag.Duration("lease", queue.DefaultLease, "lease duration")
 	pollInterval := flag.Duration("poll-interval", worker.DefaultPollInterval, "empty queue poll interval")
+	shutdownGrace := flag.Duration("shutdown-grace", worker.DefaultShutdownGrace, "grace timeout on shutdown")
 	delay := flag.Duration("demo-delay", 0, "delay before compute (for demo)")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
-		log.Fatalf("unexpected args: %v", flag.Args())
+		return fmt.Errorf("unexpected args: %v", flag.Args())
 	}
 	if *delay < 0 {
-		log.Fatal("demo-delay < 0")
+		return errors.New("demo-delay < 0")
 	}
 
 	compute := orders.Compute
@@ -45,7 +55,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := worker.RunWithPollInterval(ctx, *once, *lease, *pollInterval, compute); err != nil && (*once || ctx.Err() == nil) {
-		log.Fatal(err)
+	err := worker.RunWithGrace(ctx, *once, *lease, *pollInterval, *shutdownGrace, compute)
+	if err != nil && (*once || ctx.Err() == nil) {
+		return err
 	}
+	return nil
 }

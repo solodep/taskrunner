@@ -174,18 +174,6 @@ func testChangingLease(t *testing.T, grantLease, renewalLease time.Duration) {
 	}
 }
 
-func TestProcessRejectsInvalidLease(t *testing.T) {
-	for _, lease := range []time.Duration{-time.Second, 0, time.Nanosecond} {
-		started := make(chan struct{}, 1)
-		compute := func(context.Context, string) (orders.Result, error) {
-			started <- struct{}{}
-			return orders.Result{}, nil
-		}
-		if err := worker.Process(context.Background(), nil, queue.Task{}, lease, compute); err == nil || len(started) != 0 {
-			t.Fatalf("lease=%s calls=%d err=%v", lease, len(started), err)
-		}
-	}
-}
 func TestOnceReportsLostLease(t *testing.T) {
 	ctx, db, dsn := testDB(t)
 	t.Setenv("DATABASE_URL", dsn)

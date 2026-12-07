@@ -5,7 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -18,27 +18,31 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("api failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
 	checkReady := flag.Bool("check-ready", false, "check /readyz and exit")
 	flag.Parse()
 	if flag.NArg() > 0 {
-		log.Fatalf("unexpected args: %v", flag.Args())
+		return fmt.Errorf("unexpected args: %v", flag.Args())
 	}
 	if *checkReady {
-		if err := probeReady(*addr); err != nil {
-			log.Fatal(err)
-		}
-		return
+		return probeReady(*addr)
 	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		log.Fatal("set DATABASE_URL")
+		return errors.New("set DATABASE_URL")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	db, err := queue.OpenPool(ctx, dsn, 16)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer db.Close()
 	server := http.Server{
@@ -50,12 +54,10 @@ func main() {
 	}
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	log.Printf("listening on %s", listener.Addr())
-	if err := serve(ctx, &server, listener); err != nil {
-		log.Fatal(err)
-	}
+	slog.Info("listening", "addr", listener.Addr().String())
+	return serve(ctx, &server, listener)
 }
 
 func probeReady(addr string) error {
