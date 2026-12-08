@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"taskrunner/internal/httpapi"
 	"taskrunner/internal/orders"
 	"taskrunner/internal/queue"
 	"taskrunner/internal/worker"
@@ -305,4 +311,141 @@ func TestClaimAndFinishHandleMissingOrMismatchedRowsGracefully(t *testing.T) {
 	if !errors.Is(err, queue.ErrOwnershipLost) {
 		t.Fatalf("finish mismatch: got %v, want ErrOwnershipLost", err)
 	}
+}
+
+func TestPoolDefaultMaxConnsAppliedAndOverridable(t *testing.T) {
+	ctx, _, dsn := testDB(t)
+	p1, err := queue.OpenPool(ctx, dsn, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p1.Close()
+	if got := p1.Config().MaxConns; got != 16 {
+		t.Fatalf("default pool MaxConns=%d, want 16", got)
+	}
+
+	p2, err := queue.OpenPool(ctx, dsn, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	if got := p2.Config().MaxConns; got != 4 {
+		t.Fatalf("default pool MaxConns=%d, want 4", got)
+	}
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	p3, err := queue.OpenPool(ctx, dsn+sep+"pool_max_conns=9", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p3.Close()
+	if got := p3.Config().MaxConns; got != 9 {
+		t.Fatalf("explicit pool_max_conns=9 gave MaxConns=%d", got)
+	}
+}
+
+func TestClientCancelAndReadyzLogging(t *testing.T) {
+	_, db, _ := testDB(t)
+	api := httpapi.Handler(db)
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := httptest.NewRecorder()
+	body := `{"id":"c4a7d1e3-5b29-4f82-9a14-7e31c8b02d65","dataset_id":"orders-demo","dataset_version":"v1"}`
+	api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(body)).WithContext(canceled))
+	if w.Code != http.StatusRequestTimeout {
+		t.Errorf("canceled POST status=%d, want 408", w.Code)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("canceled POST logged: %q", buf.String())
+	}
+
+	db.Close()
+	w2 := httptest.NewRecorder()
+	api.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w2.Code != http.StatusServiceUnavailable {
+		t.Errorf("/readyz on closed DB status=%d, want 503", w2.Code)
+	}
+	if !strings.Contains(buf.String(), "task API readiness:") {
+		t.Errorf("/readyz 503 no log: %q", buf.String())
+	}
+}
+
+func TestExhaustedIndexSkipsExpiredNonFinalAttempts(t *testing.T) {
+	ctx, db, _ := testDB(t)
+	_, err := db.Exec(ctx, `
+		INSERT INTO tasks(status, attempt, max_attempts, worker_id, lease_until)
+		SELECT 'running', 1, 3, 'w1', clock_timestamp() - interval '10 seconds'
+		FROM generate_series(1, 2000);
+		ANALYZE tasks;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS)
+		SELECT id, worker_id FROM tasks WHERE status = 'running' AND attempt = max_attempts
+			AND lease_until <= statement_timestamp()
+		ORDER BY lease_until, id LIMIT 16 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, l)
+	}
+	plan := strings.Join(lines, "\n")
+	if !strings.Contains(plan, "tasks_exhausted_lease_idx") {
+		t.Fatalf("no tasks_exhausted_lease_idx in plan:\n%s", plan)
+	}
+	if strings.Contains(plan, "Rows Removed by Filter:") {
+		t.Fatalf("filtered rows with tasks_exhausted_lease_idx:\n%s", plan)
+	}
+}
+
+func TestWorkerCustomPollInterval(t *testing.T) {
+	ctx, db, dsn := testDB(t)
+	t.Setenv("DATABASE_URL", dsn)
+
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var loopErr error
+	go func() {
+		defer close(done)
+		loopErr = worker.RunWithPollInterval(loopCtx, false, queue.DefaultLease, 20*time.Millisecond, orders.Compute)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Даем воркеру уйти в паузу на пустой очереди до вставки задачи.
+	time.Sleep(40 * time.Millisecond)
+	id := insertTestTask(t, ctx, db, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s, err := queue.Lookup(ctx, db, id)
+		if err == nil && s.Status == "completed" && s.Attempt == 1 && s.Result != nil && s.Result.TotalKopecks == 12500 {
+			cancel()
+			<-done
+			if !errors.Is(loopErr, context.Canceled) {
+				t.Fatalf("worker exit err=%v, want context.Canceled", loopErr)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("task %s not done", id)
 }
