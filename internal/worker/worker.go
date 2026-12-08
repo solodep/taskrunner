@@ -59,6 +59,9 @@ func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownG
 		return err
 	}
 	workerID := fmt.Sprintf("%x", id)
+	if pod := os.Getenv("TASKRUNNER_POD_NAME"); pod != "" {
+		workerID = pod + "/" + workerID
+	}
 
 	for {
 		task, err := queue.Claim(ctx, db, workerID, lease)
