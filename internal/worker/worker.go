@@ -110,7 +110,9 @@ func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *p
 	defer cancelWork()
 
 	done := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-done:
 			return
@@ -129,6 +131,7 @@ func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *p
 
 	err := Process(workCtx, db, task, lease, compute)
 	close(done)
+	<-watchDone
 	return err
 }
 
@@ -179,18 +182,12 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 					case <-finishCtx.Done():
 						return
 					case <-heartbeat.C:
-						started := time.Now()
-						renewCtx, stop := context.WithTimeout(finishCtx, min(interval, 5*time.Second))
-						err := queue.Renew(renewCtx, db, task, lease)
-						stop()
+						err := renewStep(finishCtx, db, task, lease, interval, &renewBy, &next)
 						if err != nil {
 							if finishCtx.Err() != nil || !queue.TemporaryDBError(err) {
 								return
 							}
-							next = nextRetryAt(next, interval, renewBy)
-						} else {
-							renewBy = started.Add(lease)
-							next = started.Add(interval)
+							slog.Warn("renew failed in finish", "worker", task.Worker, "task", task.ID, "attempt", task.Attempt, "err", err)
 						}
 						heartbeat.Reset(max(0, time.Until(next)))
 					}
@@ -201,25 +198,33 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 			<-hbDone
 			return err
 		case <-heartbeat.C:
-			started := time.Now()
-			renewCtx, stop := context.WithTimeout(ctx, min(interval, 5*time.Second))
-			err := queue.Renew(renewCtx, db, task, lease)
-			stop()
+			err := renewStep(ctx, db, task, lease, interval, &renewBy, &next)
 			if err != nil {
 				if missedRenewal || ctx.Err() != nil || !queue.TemporaryDBError(err) {
 					return err
 				}
 				missedRenewal = true
-				next = nextRetryAt(next, interval, renewBy)
 				slog.Warn("renew failed", "worker", task.Worker, "task", task.ID, "attempt", task.Attempt, "err", err)
 			} else {
 				missedRenewal = false
-				renewBy = started.Add(lease)
-				next = started.Add(interval)
 			}
 			heartbeat.Reset(max(0, time.Until(next)))
 		}
 	}
+}
+
+func renewStep(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease, interval time.Duration, renewBy, next *time.Time) error {
+	started := time.Now()
+	renewCtx, stop := context.WithTimeout(ctx, min(interval, 5*time.Second))
+	err := queue.Renew(renewCtx, db, task, lease)
+	stop()
+	if err != nil {
+		*next = nextRetryAt(*next, interval, *renewBy)
+		return err
+	}
+	*renewBy = started.Add(lease)
+	*next = started.Add(interval)
+	return nil
 }
 
 // Считаем время следующего повтора heartbeat; если плановый слот уже в прошлом,
