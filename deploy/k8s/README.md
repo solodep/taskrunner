@@ -26,3 +26,17 @@ $trace = Join-Path $runs.FullName ("k8s-demo-" + (Get-Date -Format 'yyyyMMdd-HHm
 4. После истечения срока владения другой Pod воркера забирает задачу со второй попыткой, завершает ее и сохраняет единственный результат.
 5. Сверяет через API и напрямую в PostgreSQL исходный UUID, `count=3`, `total_kopecks=12500`, журнал событий и восстановление трех реплик `worker`.
 
+## Хранилище и очистка
+
+Проверка сохранности данных на PVC при замене Pod PostgreSQL:
+
+```powershell
+kubectl --kubeconfig $cfg --context kind-coursework-taskrunner -n coursework rollout restart deployment/db
+kubectl --kubeconfig $cfg --context kind-coursework-taskrunner -n coursework rollout status deployment/db
+```
+
+Полное удаление демонстрационного кластера:
+
+```powershell
+kind delete cluster --name coursework-taskrunner --kubeconfig $cfg
+```

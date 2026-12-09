@@ -1,11 +1,11 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Kubeconfig,
     [Parameter(Mandatory)][string]$Trace,
     [int]$Port = 18089
 )
 $ErrorActionPreference = 'Stop'
 $Kubeconfig = (Resolve-Path -LiteralPath $Kubeconfig).Path
-$Trace = [IO.Path]::GetFullPath($Trace)
+$Trace = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Trace)
 if (Test-Path -LiteralPath $Trace) { throw "trace exists: $Trace" }
 $traceDir = Split-Path -Parent $Trace
 if ($traceDir -and !(Test-Path -LiteralPath $traceDir)) {
@@ -44,7 +44,10 @@ function WaitOwner([int]$attempt) {
 
 $before = @(ReadyWorkers)
 if ($before.Count -ne 3) { throw "need 3 ready workers" }
-$kubeArg = $Kubeconfig
+# Проверяем, что локальный порт свободен, чтобы не постучаться в чужой процесс.
+$probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port)
+$probe.Start(); $probe.Stop()
+$kubeArg = if ($PSVersionTable.PSVersion.Major -lt 7) { '"' + $Kubeconfig + '"' } else { $Kubeconfig }
 $forward = Start-Process -FilePath (Get-Command kubectl).Source -ArgumentList @('--kubeconfig', $kubeArg, '--context', $ctx, '-n', 'coursework', 'port-forward', '--address', '127.0.0.1', 'svc/api', ("${Port}:8080")) -WindowStyle Hidden -PassThru
 try {
     $ready = $false
