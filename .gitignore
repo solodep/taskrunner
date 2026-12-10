@@ -3,5 +3,6 @@
 /worker
 /worker.exe
 /.env
+/*.dump
 /reports/runs/
 /scripts/**/__pycache__/
