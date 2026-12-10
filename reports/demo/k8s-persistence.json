@@ -1,0 +1,7 @@
+{
+  "task": "347f5eb1-8875-4a4c-af8a-26a552545b9a",
+  "old_db_pod_uid": "c78a6946-8a1a-4252-9b88-8036b8773598",
+  "new_db_pod_uid": "058d1b87-c46e-40b9-9b24-51ee4ae15c7f",
+  "result": "1|2|3|12500",
+  "pvc": "Bound"
+}
