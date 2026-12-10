@@ -1,0 +1,19 @@
+{
+  "first_posts": 1536,
+  "retries": {
+    "completed": 316,
+    "running": 2,
+    "queued": 1218
+  },
+  "identical_id_sets": true,
+  "audit": {
+    "tasks": 1536,
+    "results": 1536,
+    "workers": 3,
+    "correct": 1536
+  },
+  "db_exit_code": 0,
+  "results_after_restart": 1536,
+  "same_snapshot_after_restart": true,
+  "all_results_match_after_restart": true
+}

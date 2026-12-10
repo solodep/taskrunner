@@ -1,0 +1,160 @@
+{
+  "database": "16.14",
+  "historical_rows": 100000,
+  "live_leases": 3,
+  "measured": "FIFO and expiry SELECT FOR UPDATE SKIP LOCKED measured separately on temporary tables, warm cache, 1 warmup then 15 samples",
+  "samples": [
+    {
+      "schema": "003",
+      "queued": 0,
+      "executions": 15,
+      "median_ms": 0.049,
+      "input_rows_to_sort": [
+        0
+      ],
+      "candidate_indexes": [
+        "tasks_queue_idx",
+        "tasks_lease_idx"
+      ],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 3
+    },
+    {
+      "schema": "004",
+      "queued": 0,
+      "executions": 15,
+      "median_ms": 0.03,
+      "input_rows_to_sort": [],
+      "candidate_indexes": [
+        "tasks_claim_fifo_idx"
+      ],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 2
+    },
+    {
+      "schema": "003",
+      "queued": 20000,
+      "executions": 15,
+      "median_ms": 3.568,
+      "input_rows_to_sort": [
+        20000
+      ],
+      "candidate_indexes": [
+        "tasks_queue_idx",
+        "tasks_lease_idx"
+      ],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 310
+    },
+    {
+      "schema": "004",
+      "queued": 20000,
+      "executions": 15,
+      "median_ms": 0.032,
+      "input_rows_to_sort": [],
+      "candidate_indexes": [
+        "tasks_claim_fifo_idx"
+      ],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 4
+    }
+  ],
+  "expiry_scan": [
+    {
+      "live_leases": 3,
+      "expired": 0,
+      "cutoff": "clock_timestamp()",
+      "executions": 15,
+      "median_ms": 0.031,
+      "input_rows_to_sort": [
+        0
+      ],
+      "candidate_indexes": [],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 1
+    },
+    {
+      "live_leases": 3,
+      "expired": 0,
+      "cutoff": "statement_timestamp()",
+      "executions": 15,
+      "median_ms": 0.031,
+      "input_rows_to_sort": [
+        0
+      ],
+      "candidate_indexes": [],
+      "index_conditions": [],
+      "rows_removed_by_filter": 3,
+      "median_local_blocks": 1
+    },
+    {
+      "live_leases": 20000,
+      "expired": 0,
+      "cutoff": "clock_timestamp()",
+      "executions": 15,
+      "median_ms": 1.2,
+      "input_rows_to_sort": [
+        0
+      ],
+      "candidate_indexes": [],
+      "index_conditions": [],
+      "rows_removed_by_filter": 20000,
+      "median_local_blocks": 247
+    },
+    {
+      "live_leases": 20000,
+      "expired": 0,
+      "cutoff": "statement_timestamp()",
+      "executions": 15,
+      "median_ms": 0.026,
+      "input_rows_to_sort": [],
+      "candidate_indexes": [
+        "tasks_lease_idx"
+      ],
+      "index_conditions": [
+        "(lease_until <= statement_timestamp())"
+      ],
+      "rows_removed_by_filter": 0,
+      "median_local_blocks": 2
+    }
+  ],
+  "expired_non_final_scan": [
+    {
+      "schema": "004",
+      "expired_non_final": 10000,
+      "expired_final": 0,
+      "executions": 15,
+      "median_ms": 1.153,
+      "input_rows_to_sort": [],
+      "candidate_indexes": [
+        "tasks_lease_idx"
+      ],
+      "index_conditions": [
+        "(lease_until <= statement_timestamp())"
+      ],
+      "rows_removed_by_filter": 10000,
+      "median_local_blocks": 9991
+    },
+    {
+      "schema": "005",
+      "expired_non_final": 10000,
+      "expired_final": 0,
+      "executions": 15,
+      "median_ms": 0.024,
+      "input_rows_to_sort": [],
+      "candidate_indexes": [
+        "tasks_exhausted_lease_idx"
+      ],
+      "index_conditions": [
+        "(lease_until <= statement_timestamp())"
+      ],
+      "rows_removed_by_filter": 0,
+      "median_local_blocks": 1
+    }
+  ]
+}
