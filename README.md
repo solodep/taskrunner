@@ -4,10 +4,13 @@
 
 ## Первый запуск
 
-Нужен Docker с Compose V2 в режиме Linux-контейнеров. Команды ниже выполняются в PowerShell из каталога с `compose.yaml`. Они запускают один API, PostgreSQL и три воркера. Для ранее созданного тома сначала проверьте версию схемы. [Обновление БД и параметры запуска](docs/operations.md)
+Нужен Docker с Compose V2 в режиме Linux-контейнеров. Выполните команды в PowerShell из каталога с `compose.yaml`. Если том PostgreSQL уже существует, сначала [проверьте версию схемы](docs/operations.md).
+
+API и воркеры используют один образ. Сначала соберите его один раз через сервис `api`, затем запустите API, PostgreSQL и три воркера без повторной сборки.
 
 ```powershell
-docker compose up -d --build --wait --scale worker=3
+docker compose build api
+docker compose up -d --no-build --wait --scale worker=3
 $base = 'http://127.0.0.1:18080'
 Invoke-RestMethod "$base/readyz"
 $id = [guid]::NewGuid().ToString()
