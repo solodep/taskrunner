@@ -168,12 +168,8 @@ func TestHeartbeatContinuesDuringFinishLockWait(t *testing.T) {
 	ctx, db, dsn := testDB(t)
 	id := insertTestTask(t, ctx, db, 1)
 
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100ms"
-	workerPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	// Как на стенде: продление должно работать без настройки lock_timeout в DSN.
+	workerPool, err := queue.OpenPool(ctx, dsn, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +192,8 @@ func TestHeartbeatContinuesDuringFinishLockWait(t *testing.T) {
 	lockDone := make(chan struct{})
 	go func() {
 		defer close(lockDone)
-		time.Sleep(2600 * time.Millisecond)
+		// Блокировка дольше исходного срока и первого пятисекундного окна Finish.
+		time.Sleep(5600 * time.Millisecond)
 		_ = lockTx.Rollback(context.Background())
 	}()
 	defer func() { <-lockDone }()

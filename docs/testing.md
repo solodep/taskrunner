@@ -34,6 +34,8 @@ go mod verify
 
 `TestHeartbeatAfterDelayedGrant` оставляет около 700 мс от трехсекундного срока к моменту подтверждения захвата. Проверяются успешное продление, временный отказ в первом продлении и получение уже истекшей попытки. `TestExpirySweepSkipsLockedAndLiveAttempts` проверяет закрытие просроченных задач несколькими опросами при занятой строке и действующем владельце.
 
+`TestHeartbeatContinuesDuringFinishLockWait` блокирует таблицу `results` на 5,6 с при сроке владения 2,4 с и одной разрешенной попытке. Пул воркера открывается без специальной настройки `lock_timeout`. Ожидаются как минимум два продления, один результат и завершение без отказа. `TestWorkerComputeFailure` проверяет возврат ошибки в разовом режиме, сохранение причины в БД и переход к следующей задаче в режиме демона.
+
 Две точечные проверки запускаются так
 
 ```powershell
@@ -121,7 +123,7 @@ go test -v -count=1 -run 'Test(FinishLostReply|FailedFinishLostReply|FailedRepla
 | [Планы выбора задачи](../scripts/bench/queue_plans.py) | Запустить Compose-сервис `db` и выполнить `py -3 scripts/bench/queue_plans.py`. На прогретых временных таблицах отдельно измеряются выбор задачи по FIFO, поиск просроченных последних попыток (`expiry_scan`) и влияние индекса `tasks_exhausted_lease_idx` миграции 005 при 10 000 просроченных нефинальных попытках (`expired_non_final_scan`). |
 | [Пачка в Compose](../scripts/bench/compose_batch.py) | Сначала `docker compose build api`, затем `py -3 scripts/bench/compose_batch.py`. Опыт запускает отдельный Compose-проект с временными портами, ставит 1536 UUID и проверяет повторные POST. До и после перезапуска сверяются UUID каждой задачи, статус, номера попыток, количество заказов и сумма. В конце скрипт удаляет созданный для опыта том. |
 | [Наблюдение часов БД](../scripts/bench/dbclock/main.go) | Задать `TEST_DATABASE_URL` и выполнить `go run ./scripts/bench/dbclock`. Скрипт сравнивает 450 ответов PostgreSQL с монотонным временем клиента. |
-| [Задержка воркера для ручного опыта](../scripts/bench/compose.delay.yaml) | `docker compose -f compose.yaml -f scripts/bench/compose.delay.yaml up -d --build --scale worker=3`. В этом режиме срок равен 3 с, пауза вычисления 7 с. |
+| [Задержка воркера для ручного опыта](../scripts/bench/compose.delay.yaml) | Сначала `docker compose build api`, затем `docker compose -f compose.yaml -f scripts/bench/compose.delay.yaml up -d --no-build --wait --scale worker=3`. В этом режиме срок равен 3 с, пауза вычисления 7 с. |
 | [Опыт в Kubernetes и видео](../deploy/k8s/README.md) | Запустить скрипты установки и демонстрации на локальном kind. JSONL хранит исходные события для разбора и изготовления записи. |
 
 Для двух Python-опытов достаточно Python 3 со стандартной библиотекой. Оба записывают новый JSON в `reports/runs/` после выполнения проверок. Параметр `--output` принимает путь к новому файлу.

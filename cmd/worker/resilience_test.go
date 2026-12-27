@@ -174,6 +174,40 @@ func testChangingLease(t *testing.T, grantLease, renewalLease time.Duration) {
 	}
 }
 
+func TestWorkerComputeFailure(t *testing.T) {
+	ctx, db, dsn := testDB(t)
+	t.Setenv("DATABASE_URL", dsn)
+	badRow := errors.New("bad row 1")
+	fail := func(context.Context, string) (orders.Result, error) {
+		return orders.Result{}, badRow
+	}
+	id := insertTestTask(t, ctx, db, 1)
+	if err := worker.Run(ctx, true, queue.DefaultLease, fail); !errors.Is(err, badRow) {
+		t.Fatalf("one-shot error: %v", err)
+	}
+	task, err := queue.Lookup(ctx, db, id)
+	if err != nil || task.Status != "failed" || task.Failure == nil || *task.Failure != badRow.Error() || task.Result != nil {
+		t.Fatalf("failed task: %+v, err=%v", task, err)
+	}
+
+	// В режиме демона ошибка одной задачи не мешает взять следующую.
+	insertTestTask(t, ctx, db, 1)
+	insertTestTask(t, ctx, db, 1)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	calls := 0
+	err = worker.Run(runCtx, false, queue.DefaultLease, func(ctx context.Context, dataset string) (orders.Result, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return fail(ctx, dataset)
+	})
+	if !errors.Is(err, context.Canceled) || calls != 2 {
+		t.Fatalf("daemon stopped after %d calls: %v", calls, err)
+	}
+}
+
 func TestOnceReportsLostLease(t *testing.T) {
 	ctx, db, dsn := testDB(t)
 	t.Setenv("DATABASE_URL", dsn)

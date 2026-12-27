@@ -17,6 +17,45 @@ $node = "$name-control-plane"
 function Check([string]$step) { if ($LASTEXITCODE -ne 0) { throw "$step failed ($LASTEXITCODE)" } }
 function K { & kubectl --kubeconfig $Kubeconfig --context $ctx -n coursework @args; Check 'kubectl' }
 
+function Initialize-DatabaseSecret {
+    $name = 'taskrunner-db-secret'
+    $existing = K get secret $name --ignore-not-found -o json | ConvertFrom-Json
+    if ($existing) {
+        if (!$existing.data.POSTGRES_PASSWORD -or !$existing.data.DATABASE_URL) {
+            throw "Incomplete Secret $name. Restore the database credentials before reinstalling."
+        }
+        if (![string]::IsNullOrWhiteSpace($DbPassword)) {
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($DbPassword))
+            if ($encoded -cne $existing.data.POSTGRES_PASSWORD) {
+                throw "DbPassword differs from the existing Secret. The installer does not rotate PostgreSQL passwords."
+            }
+        }
+        return
+    }
+
+    $password = $DbPassword
+    if ([string]::IsNullOrWhiteSpace($password)) {
+        if (K get pvc task-data --ignore-not-found -o name) {
+            throw "PVC task-data exists without $name. Supply the original password via -DbPassword."
+        }
+        $password = [guid]::NewGuid().ToString('N')
+    }
+    $userInfo = [Uri]::EscapeDataString($password)
+    $data = @{
+        POSTGRES_USER = 'runner'
+        POSTGRES_DB = 'tasks'
+        POSTGRES_PASSWORD = $password
+        DATABASE_URL = "postgres://runner:${userInfo}@db:5432/tasks?sslmode=disable"
+    }
+    foreach ($key in @($data.Keys)) {
+        $data[$key] = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($data[$key]))
+    }
+    # Только create: параллельный запуск не должен перезаписать уже используемый пароль.
+    $secret = @{apiVersion = 'v1'; kind = 'Secret'; metadata = @{name = $name}; data = $data}
+    $secret | ConvertTo-Json -Depth 4 -Compress | kubectl --kubeconfig $Kubeconfig --context $ctx -n coursework create -f -
+    Check 'db secret'
+}
+
 $clusters = & $Kind get clusters
 Check 'kind get clusters'
 if ($clusters -notcontains $name) {
@@ -70,18 +109,7 @@ Check 'namespace'
 $cmYaml = K create configmap queue-migrations "--from-file=$root/migrations" --dry-run=client -o yaml
 $cmYaml | kubectl --kubeconfig $Kubeconfig --context $ctx -n coursework apply -f -
 Check 'migrations'
-if ([string]::IsNullOrWhiteSpace($DbPassword)) {
-    $DbPassword = [guid]::NewGuid().ToString('N')
-}
-$dbUrl = "postgres://runner:${DbPassword}@db:5432/tasks?sslmode=disable"
-$secYaml = K create secret generic taskrunner-db-secret `
-    "--from-literal=POSTGRES_USER=runner" `
-    "--from-literal=POSTGRES_DB=tasks" `
-    "--from-literal=POSTGRES_PASSWORD=$DbPassword" `
-    "--from-literal=DATABASE_URL=$dbUrl" `
-    --dry-run=client -o yaml
-$secYaml | kubectl --kubeconfig $Kubeconfig --context $ctx -n coursework apply -f -
-Check 'db secret'
+Initialize-DatabaseSecret
 K apply -f "$PSScriptRoot/db.yaml"
 K rollout status deploy/db --timeout=180s
 # Скрипты из initdb.d запускаются только на пустом PVC, поэтому идемпотентные 004/005 докатываем явно.

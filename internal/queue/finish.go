@@ -137,6 +137,11 @@ func applyFinish(ctx context.Context, tx pgx.Tx, task Task, result orders.Result
 	if computeErr != nil {
 		status = "failed"
 	} else {
+		// INSERT нужен ROW EXCLUSIVE. Не ждем его, пока держим строку tasks:
+		// при 55P03 транзакция откатится, и между повторами Renew сможет продлить срок.
+		if _, err := tx.Exec(ctx, "LOCK TABLE results IN ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO results(task_id, accepted_attempt, order_count, total_kopecks)
                 VALUES ($1, $2, $3, $4)`, task.ID, task.Attempt, result.Count, result.TotalKopecks)
 		if err != nil {

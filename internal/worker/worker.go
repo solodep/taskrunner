@@ -21,6 +21,9 @@ const DefaultPollInterval = 300 * time.Millisecond
 // Время на завершение активной задачи при остановке (0 = прерываем сразу).
 const DefaultShutdownGrace time.Duration = 0
 
+// Ошибка расчета, которую уже удалось записать в БД со статусом failed.
+var errComputeFailed = errors.New("task computation failed")
+
 type ComputeFunc func(context.Context, string) (orders.Result, error)
 
 func Run(ctx context.Context, once bool, lease time.Duration, compute ComputeFunc) error {
@@ -67,7 +70,14 @@ func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownG
 		task, err := queue.Claim(ctx, db, workerID, lease)
 		if err == nil && task != nil {
 			err = processWithGrace(ctx, once, shutdownGrace, db, *task, lease, compute)
-			slog.Info("attempt done", "worker", workerID, "task", task.ID, "attempt", task.Attempt, "err", err)
+			if errors.Is(err, errComputeFailed) {
+				slog.Error("task failed", "worker", workerID, "task", task.ID, "attempt", task.Attempt, "err", err)
+				if !once {
+					continue
+				}
+			} else {
+				slog.Info("attempt done", "worker", workerID, "task", task.ID, "attempt", task.Attempt, "err", err)
+			}
 		}
 		if once {
 			return err
@@ -199,6 +209,9 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 			err := queue.Finish(ctx, db, task, result, computeErr)
 			stopFinish()
 			<-hbDone
+			if err == nil && computeErr != nil {
+				return fmt.Errorf("%w: %w", errComputeFailed, computeErr)
+			}
 			return err
 		case <-heartbeat.C:
 			err := renewStep(ctx, db, task, lease, interval, &renewBy, &next)
