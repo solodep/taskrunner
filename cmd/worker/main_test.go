@@ -95,7 +95,7 @@ var testSchemaSeq atomic.Uint64
 func testDB(t *testing.T) (context.Context, *pgxpool.Pool, string) {
 	t.Helper()
 	ctx, db, dsn := testSchema(t)
-	applyMigrations(t, ctx, db, "001_queue.sql", "002_leases.sql", "003_submission.sql", "004_claim_fifo.sql", "005_indexes_and_checks.sql")
+	applyMigrations(t, ctx, db, "001_queue.sql", "002_leases.sql", "003_submission.sql", "004_claim_fifo.sql", "005_indexes_and_checks.sql", "006_worker_activity.sql")
 	return ctx, db, dsn
 }
 

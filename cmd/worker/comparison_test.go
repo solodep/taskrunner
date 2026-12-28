@@ -11,6 +11,28 @@ import (
 
 const comparisonBatch = 192
 const observationWindow = 1500 * time.Millisecond
+const recoveryLimit = 5 * time.Second
+
+func recoveredWithin(elapsed, limit time.Duration) bool {
+	return elapsed > 0 && elapsed <= limit
+}
+
+func TestRecoveryWindows(t *testing.T) {
+	for _, tc := range []struct {
+		elapsed                time.Duration
+		comparison, acceptance bool
+	}{
+		{0, false, false},
+		{1500 * time.Millisecond, true, true},
+		{2 * time.Second, false, true},
+		{5 * time.Second, false, true},
+		{5*time.Second + time.Nanosecond, false, false},
+	} {
+		if recoveredWithin(tc.elapsed, observationWindow) != tc.comparison || recoveredWithin(tc.elapsed, recoveryLimit) != tc.acceptance {
+			t.Errorf("incorrect recovery assessment for %s", tc.elapsed)
+		}
+	}
+}
 
 func (s *trial) seedComparison(n int) {
 	s.exec(`INSERT INTO tasks(id) SELECT md5('bench-orders-' || i::text)::uuid FROM generate_series(1, $1::integer) i`, n)
@@ -73,8 +95,13 @@ func (s *trial) measure(mode, scenario string) comparisonMetrics {
 			}
 		}
 
-		// Одинаковое окно наблюдения для обоих режимов; выходим сразу после перевыдачи.
-		for {
+		// Для сравнения фиксируем исход в окне 1,5 с, а основную очередь
+		// дополнительно наблюдаем до предела 5 с, даже если первое окно пропущено.
+		limit := observationWindow
+		if !basic {
+			limit = recoveryLimit
+		}
+		for time.Since(start) < limit {
 			var next *scenarioActor
 			for i, r := range broadcast(t, s.actors[1:], acquire) {
 				if r == "claimed" && next == nil {
@@ -88,12 +115,12 @@ func (s *trial) measure(mode, scenario string) comparisonMetrics {
 				next.expect(t, finish, "ok")
 				break
 			}
-			if time.Since(start) >= observationWindow {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(min(20*time.Millisecond, limit-time.Since(start)))
 		}
 		m.elapsed = time.Since(start)
+		if !basic && !recoveredWithin(m.recovery, recoveryLimit) {
+			t.Errorf("no confirmed recovery within %s (recovery=%s, elapsed=%s)", recoveryLimit, m.recovery, m.elapsed)
+		}
 	case "stale":
 		s.seedComparison(1)
 		owner.expect(t, acquire, "claimed")
@@ -198,7 +225,8 @@ func TestQueueComparison(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, []string{"scenario", "workers", "repeat", "mode", "tasks", "completed", "missing", "stuck", "duplicate_accepts", "stale_accepts", "elapsed_ms", "recovery_ms", "remaining_lease_ms", "tasks_per_sec", "batch_p95_ms", "check"})
+	header := []string{"scenario", "workers", "repeat", "mode", "tasks", "completed", "missing", "stuck", "duplicate_accepts", "stale_accepts", "elapsed_ms", "recovery_ms", "remaining_lease_ms", "tasks_per_sec", "batch_p95_ms", "check", "recovered_within_1500ms", "recovered_within_5s"}
+	write(t, header)
 	for _, scenario := range []string{"batch", "kill", "stale"} {
 		for _, workers := range []int{2, 3} {
 			for rep := 1; rep <= 6; rep++ {
@@ -208,7 +236,7 @@ func TestQueueComparison(t *testing.T) {
 				}
 				for _, mode := range modes {
 					t.Run(fmt.Sprintf("%s/%dw/%d/%s", scenario, workers, rep, mode), func(t *testing.T) {
-						row := make([]string, 16)
+						row := make([]string, len(header))
 						row[0], row[1], row[2], row[3] = scenario, strconv.Itoa(workers), strconv.Itoa(rep), mode
 						t.Cleanup(func() {
 							row[15] = "PASS"
@@ -232,8 +260,12 @@ func TestQueueComparison(t *testing.T) {
 							recovery = fmt.Sprintf("%.3f", float64(m.recovery)/float64(time.Millisecond))
 						}
 						remaining := ""
+						if scenario == "kill" {
+							row[16] = strconv.FormatBool(recoveredWithin(m.recovery, observationWindow))
+						}
 						if scenario == "kill" && mode == "protected" {
 							remaining = fmt.Sprintf("%.3f", m.remainingLeaseMS)
+							row[17] = strconv.FormatBool(recoveredWithin(m.recovery, recoveryLimit))
 						}
 						copy(row[4:], []string{strconv.Itoa(m.tasks), strconv.Itoa(m.completed), strconv.Itoa(m.missing), strconv.Itoa(m.stuck), strconv.Itoa(m.duplicates), strconv.Itoa(m.stale), fmt.Sprintf("%.3f", float64(m.elapsed)/float64(time.Millisecond)), recovery, remaining, rate, p95})
 					})

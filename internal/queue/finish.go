@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"taskrunner/internal/orders"
+	"taskrunner/internal/model"
 )
 
 // Сохраняем event_id и решение отказа между повторами при обрыве COMMIT.
@@ -23,7 +23,7 @@ func (r *finishReceipt) record(ctx context.Context, tx pgx.Tx, task Task, event 
 }
 
 // Finish дает одну дополнительную попытку транзакции при временном сбое или обрыве COMMIT.
-func Finish(ctx context.Context, db TransactionStarter, task Task, result orders.Result, computeErr error) error {
+func Finish(ctx context.Context, db TransactionStarter, task Task, result model.Result, computeErr error) error {
 	var receipt finishReceipt
 	for i := 0; ; i++ {
 		callCtx, cancel := context.WithTimeout(ctx, transactionTimeout)
@@ -41,7 +41,7 @@ func Finish(ctx context.Context, db TransactionStarter, task Task, result orders
 }
 
 // При коротком lock_timeout на стороне Postgres повторяем попытку записи после небольшой паузы.
-func finishWithLockWait(ctx context.Context, db TransactionStarter, task Task, result orders.Result, computeErr error, receipt *finishReceipt) (bool, error) {
+func finishWithLockWait(ctx context.Context, db TransactionStarter, task Task, result model.Result, computeErr error, receipt *finishReceipt) (bool, error) {
 	for delay := 25 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
 		uncertain, err := finishOnce(ctx, db, task, result, computeErr, receipt)
 		if uncertain || !isLockTimeout(err) {
@@ -55,7 +55,7 @@ func finishWithLockWait(ctx context.Context, db TransactionStarter, task Task, r
 	}
 }
 
-func finishOnce(ctx context.Context, db TransactionStarter, task Task, result orders.Result, computeErr error, receipt *finishReceipt) (bool, error) {
+func finishOnce(ctx context.Context, db TransactionStarter, task Task, result model.Result, computeErr error, receipt *finishReceipt) (bool, error) {
 	tx, err := beginQueueTx(ctx, db)
 	if err != nil {
 		return false, err
@@ -72,7 +72,7 @@ func finishOnce(ctx context.Context, db TransactionStarter, task Task, result or
 	return false, decision
 }
 
-func applyFinish(ctx context.Context, tx pgx.Tx, task Task, result orders.Result, computeErr error, receipt *finishReceipt) error {
+func applyFinish(ctx context.Context, tx pgx.Tx, task Task, result model.Result, computeErr error, receipt *finishReceipt) error {
 	var rejection error
 	reason, err := ownership(ctx, tx, task)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -100,7 +100,7 @@ func applyFinish(ctx context.Context, tx pgx.Tx, task Task, result orders.Result
 	}
 	if reason == "task is completed" && computeErr == nil {
 		// В tasks.worker_id после завершения лежит NULL, поэтому владельца читаем из task_events.
-		var accepted orders.Result
+		var accepted model.Result
 		var owner string
 		err = tx.QueryRow(ctx, `SELECT r.order_count, r.total_kopecks, e.worker_id
 				FROM results r JOIN task_events e ON e.task_id = r.task_id

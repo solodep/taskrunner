@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/orders"
+	"taskrunner/internal/model"
 	"taskrunner/internal/queue"
 )
 
@@ -21,10 +21,25 @@ const DefaultPollInterval = 300 * time.Millisecond
 // Время на завершение активной задачи при остановке (0 = прерываем сразу).
 const DefaultShutdownGrace time.Duration = 0
 
+const DefaultTaskTimeout = time.Minute
+
+var ErrTaskTimeout = errors.New("task computation timed out")
+var errComputeStuck = errors.New("computation ignored cancellation")
+
+type Options struct {
+	Once            bool
+	Lease           time.Duration
+	PollInterval    time.Duration
+	MaxPollInterval time.Duration
+	ShutdownGrace   time.Duration
+	TaskTimeout     time.Duration
+	HealthAddr      string
+}
+
 // Ошибка расчета, которую уже удалось записать в БД со статусом failed.
 var errComputeFailed = errors.New("task computation failed")
 
-type ComputeFunc func(context.Context, string) (orders.Result, error)
+type ComputeFunc func(context.Context, string) (model.Result, error)
 
 func Run(ctx context.Context, once bool, lease time.Duration, compute ComputeFunc) error {
 	return RunWithPollInterval(ctx, once, lease, DefaultPollInterval, compute)
@@ -36,13 +51,28 @@ func RunWithPollInterval(ctx context.Context, once bool, lease, pollInterval tim
 
 // RunWithGrace опрашивает очередь и при отмене ctx в режиме демона дает текущей задаче до shutdownGrace.
 func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownGrace time.Duration, compute ComputeFunc) error {
+	return RunWithOptions(ctx, Options{Once: once, Lease: lease, PollInterval: pollInterval,
+		ShutdownGrace: shutdownGrace, TaskTimeout: DefaultTaskTimeout}, compute)
+}
+
+func RunWithOptions(ctx context.Context, opts Options, compute ComputeFunc) error {
+	once, lease, pollInterval := opts.Once, opts.Lease, opts.PollInterval
 	if lease < time.Millisecond {
 		return errors.New("lease < 1ms")
 	}
 	if pollInterval <= 0 {
 		return errors.New("poll interval <= 0")
 	}
-	if shutdownGrace < 0 {
+	if opts.MaxPollInterval == 0 {
+		opts.MaxPollInterval = pollInterval
+	}
+	if opts.MaxPollInterval < pollInterval {
+		return errors.New("max poll interval < poll interval")
+	}
+	if opts.TaskTimeout <= 0 {
+		return errors.New("task timeout <= 0")
+	}
+	if opts.ShutdownGrace < 0 {
 		return errors.New("shutdown grace < 0")
 	}
 	if compute == nil {
@@ -66,11 +96,28 @@ func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownG
 		workerID = pod + "/" + workerID
 	}
 
+	var activity *activityMonitor
+	if !once {
+		activity = newActivityMonitor(opts)
+		stop, err := activity.start(ctx, db, workerID, opts.HealthAddr)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	for {
 		task, err := queue.Claim(ctx, db, workerID, lease)
+		if err == nil {
+			activity.record()
+		}
 		if err == nil && task != nil {
-			err = processWithGrace(ctx, once, shutdownGrace, db, *task, lease, compute)
-			if errors.Is(err, errComputeFailed) {
+			pollInterval = opts.PollInterval
+			err = processWithGrace(ctx, db, *task, opts, compute, activity)
+			if errors.Is(err, errComputeStuck) {
+				// Не накапливаем горутины, которые продолжили работу после отмены.
+				return err
+			}
+			if errors.Is(err, errComputeFailed) || errors.Is(err, ErrTaskTimeout) {
 				slog.Error("task failed", "worker", workerID, "task", task.ID, "attempt", task.Attempt, "err", err)
 				if !once {
 					continue
@@ -110,14 +157,16 @@ func RunWithGrace(ctx context.Context, once bool, lease, pollInterval, shutdownG
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(pollInterval):
+				pollInterval += min(pollInterval, opts.MaxPollInterval-pollInterval)
 			}
 		}
 	}
 }
 
-func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *pgxpool.Pool, task queue.Task, lease time.Duration, compute ComputeFunc) error {
-	if once || grace <= 0 {
-		return Process(ctx, db, task, lease, compute)
+func processWithGrace(ctx context.Context, db *pgxpool.Pool, task queue.Task, opts Options, compute ComputeFunc, activity *activityMonitor) error {
+	grace := opts.ShutdownGrace
+	if opts.Once || grace <= 0 {
+		return process(ctx, db, task, opts, compute, activity)
 	}
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
@@ -142,7 +191,7 @@ func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *p
 		}
 	}()
 
-	err := Process(workCtx, db, task, lease, compute)
+	err := process(workCtx, db, task, opts, compute, activity)
 	close(done)
 	<-watchDone
 	return err
@@ -150,21 +199,34 @@ func processWithGrace(ctx context.Context, once bool, grace time.Duration, db *p
 
 // Process выполняет задачу, продлевает лиз и фиксирует результат в БД.
 func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.Duration, compute ComputeFunc) error {
+	return process(ctx, db, task, Options{Lease: lease, TaskTimeout: DefaultTaskTimeout}, compute, nil)
+}
+
+func process(ctx context.Context, db *pgxpool.Pool, task queue.Task, opts Options, compute ComputeFunc, activity *activityMonitor) (retErr error) {
+	lease := opts.Lease
 	if lease < 3*time.Microsecond {
 		return errors.New("lease < 3us")
 	}
 	if compute == nil {
 		return errors.New("compute is nil")
 	}
-	jobCtx, cancel := context.WithCancel(ctx)
+	jobCtx, cancel := context.WithTimeoutCause(ctx, opts.TaskTimeout, ErrTaskTimeout)
+	deadline, _ := jobCtx.Deadline()
 	done := make(chan struct{})
-	var result orders.Result
+	var result model.Result
 	var computeErr error
 	go func() {
 		defer close(done)
 		result, computeErr = compute(jobCtx, task.Dataset)
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			retErr = fmt.Errorf("%w: %w", errComputeStuck, retErr)
+		}
+	}()
 	interval := lease / 3
 	renewBy := task.RenewBy
 	next := time.Now().Add(interval)
@@ -179,12 +241,17 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 	missedRenewal := false
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-jobCtx.Done():
+			return context.Cause(jobCtx)
 		case <-done:
-			if err := ctx.Err(); err != nil {
+			// Если одновременно готовы оба канала, просроченный результат не принимаем.
+			if err := context.Cause(jobCtx); err != nil {
 				return err
 			}
+			if !time.Now().Before(deadline) {
+				return ErrTaskTimeout
+			}
+			cancel()
 			// Продолжаем продлевать лиз, пока Finish ждет снятия временных блокировок в БД.
 			finishCtx, stopFinish := context.WithCancel(ctx)
 			hbDone := make(chan struct{})
@@ -201,6 +268,8 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 								return
 							}
 							slog.Warn("renew failed in finish", "worker", task.Worker, "task", task.ID, "attempt", task.Attempt, "err", err)
+						} else {
+							activity.record()
 						}
 						heartbeat.Reset(max(0, time.Until(next)))
 					}
@@ -214,7 +283,10 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 			}
 			return err
 		case <-heartbeat.C:
-			err := renewStep(ctx, db, task, lease, interval, &renewBy, &next)
+			err := renewStep(jobCtx, db, task, lease, interval, &renewBy, &next)
+			if cause := context.Cause(jobCtx); cause != nil {
+				return cause
+			}
 			if err != nil {
 				if missedRenewal || ctx.Err() != nil || !queue.TemporaryDBError(err) {
 					return err
@@ -222,6 +294,7 @@ func Process(ctx context.Context, db *pgxpool.Pool, task queue.Task, lease time.
 				missedRenewal = true
 				slog.Warn("renew failed", "worker", task.Worker, "task", task.ID, "attempt", task.Attempt, "err", err)
 			} else {
+				activity.record()
 				missedRenewal = false
 			}
 			heartbeat.Reset(max(0, time.Until(next)))

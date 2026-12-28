@@ -34,9 +34,20 @@ function ReadyWorkers {
 }
 function WaitOwner([int]$attempt) {
     $end = [datetime]::UtcNow.AddSeconds(55)
+    # Удалять можно только действующего владельца. За время kubectl delete
+    # вторая попытка уже может завершиться, поэтому ее ищем в журнале.
+    $query = if ($attempt -eq 1) {
+        "SELECT CASE WHEN status='running' AND attempt=1 THEN split_part(worker_id,'/',1) WHEN status<>'queued' THEN 'missed!' END FROM tasks WHERE id='$taskId'"
+    } else {
+        "SELECT split_part(worker_id,'/',1) FROM task_events WHERE task_id='$taskId' AND event_type='claimed' AND attempt=$attempt"
+    }
     do {
-        $name = (SQL "SELECT split_part(worker_id,'/',1) FROM tasks WHERE id='$taskId' AND status='running' AND attempt=$attempt") -join "`n"
-        if ($name.Trim()) { return $name.Trim() }
+        $name = ((SQL $query) -join "`n").Trim()
+        if ($name -eq 'missed!') { throw 'first attempt is no longer running' }
+        if ($name) {
+            if ($name -cnotmatch '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') { throw "bad owner for attempt $attempt" }
+            return $name
+        }
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $end)
     throw "timeout waiting for attempt $attempt"

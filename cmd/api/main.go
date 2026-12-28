@@ -26,6 +26,7 @@ func main() {
 
 func run() error {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
+	maxPending := flag.Int("max-pending", 0, "queued and running task limit (0 = unlimited)")
 	checkReady := flag.Bool("check-ready", false, "check /readyz and exit")
 	flag.Parse()
 	if flag.NArg() > 0 {
@@ -33,6 +34,9 @@ func run() error {
 	}
 	if *checkReady {
 		return probeReady(*addr)
+	}
+	if *maxPending < 0 {
+		return errors.New("max-pending < 0")
 	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -47,7 +51,7 @@ func run() error {
 	defer db.Close()
 	server := http.Server{
 		Addr:         *addr,
-		Handler:      httpapi.Handler(db),
+		Handler:      httpapi.HandlerWithLimit(db, *maxPending),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  time.Minute,

@@ -75,7 +75,21 @@ spec:
         - name: worker
           image: coursework-taskrunner:local
           imagePullPolicy: Never
-          command: ["/worker", "-lease", "9s", "-demo-delay", "14s"]
+          command: ["/worker", "-lease", "9s", "-demo-delay", "14s", "-health-addr", ":8081"]
+          ports:
+            - containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            periodSeconds: 2
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 5
+            timeoutSeconds: 2
           env:
             - name: DATABASE_URL
               valueFrom:

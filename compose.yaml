@@ -4,7 +4,8 @@ x-app: &app
   build: .
   restart: on-failure
   environment:
-    DATABASE_URL: postgres://runner:${POSTGRES_PASSWORD:-local_demo}@db:5432/tasks?sslmode=disable
+    DATABASE_URL: postgres://runner@db:5432/tasks?sslmode=disable
+    PGPASSWORD: ${POSTGRES_PASSWORD:-local_demo}
   depends_on:
     db:
       condition: service_healthy
@@ -12,7 +13,7 @@ services:
   api:
     <<: *app
     stop_grace_period: 25s
-    command: ["/api", "-addr", ":8080"]
+    command: ["/api", "-addr", ":8080", "-max-pending", "${TASKRUNNER_MAX_PENDING:-0}"]
     healthcheck:
       test: ["CMD", "/api", "-check-ready"]
       interval: 3s
@@ -23,7 +24,7 @@ services:
       - "127.0.0.1:${TASKRUNNER_API_PORT:-18080}:8080"
   worker:
     <<: *app
-    command: ["/worker"]
+    command: ["/worker", "-max-poll-interval", "${TASKRUNNER_MAX_POLL_INTERVAL:-0}"]
   db:
     image: postgres:16-alpine
     restart: on-failure

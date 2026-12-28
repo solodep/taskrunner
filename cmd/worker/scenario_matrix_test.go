@@ -289,7 +289,7 @@ func (s *trial) run(name string, rep int) {
 			a.kill(t)
 			start := time.Now()
 			// Опрашиваем живыми процессами до реального истечения срока.
-			for {
+			for time.Since(start) < recoveryLimit {
 				replies := broadcast(t, peers, "claim")
 				var owner *scenarioActor
 				for i, r := range replies {
@@ -301,11 +301,15 @@ func (s *trial) run(name string, rep int) {
 				}
 				if owner != nil {
 					s.recovery = time.Since(start)
+					if !recoveredWithin(s.recovery, recoveryLimit) {
+						t.Errorf("recovery %s exceeds %s", s.recovery, recoveryLimit)
+					}
 					owner.expect(t, "finish", "ok")
 					return
 				}
-				time.Sleep(20 * time.Millisecond)
+				time.Sleep(min(20*time.Millisecond, recoveryLimit-time.Since(start)))
 			}
+			t.Fatalf("no recovery within %s", recoveryLimit)
 		}
 
 		if name == "kill_before_commit" {

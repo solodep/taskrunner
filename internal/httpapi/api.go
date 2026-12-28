@@ -22,6 +22,10 @@ import (
 var uuid = regexp.MustCompile("(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
 
 func Handler(db *pgxpool.Pool) http.Handler {
+	return HandlerWithLimit(db, 0)
+}
+
+func HandlerWithLimit(db *pgxpool.Pool, maxPending int) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -43,6 +47,22 @@ func Handler(db *pgxpool.Pool) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+	// Готовность API читать и принимать задачи не зависит от числа обработчиков.
+	mux.HandleFunc("GET /workersz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		activity, err := queue.ReadActivity(ctx, db)
+		if err != nil {
+			slog.Warn("worker activity unavailable", "err", err)
+			fail(w, http.StatusServiceUnavailable, "worker activity unavailable")
+			return
+		}
+		status := http.StatusOK
+		if activity.ActiveWorkers == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, activity)
 	})
 	mux.HandleFunc("POST /tasks", func(w http.ResponseWriter, r *http.Request) {
 		if headers := r.Header.Values("Content-Type"); len(headers) > 0 {
@@ -75,7 +95,7 @@ func Handler(db *pgxpool.Pool) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		task, created, err := queue.Submit(ctx, db, input["id"], input["dataset_id"], input["dataset_version"])
+		task, created, err := queue.SubmitWithLimit(ctx, db, input["id"], input["dataset_id"], input["dataset_version"], maxPending)
 		if err != nil {
 			handleError(w, err)
 			return
@@ -187,6 +207,9 @@ func handleError(w http.ResponseWriter, err error) {
 		return
 	case errors.Is(err, queue.ErrInputConflict):
 		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, queue.ErrQueueFull):
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, queue.ErrUnknownDataset):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, pgx.ErrNoRows):

@@ -11,15 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"taskrunner/internal/model"
 )
 
 //go:embed orders-v1.csv
 var datasets embed.FS
 
-type Result struct {
-	Count        int64 `json:"count"`
-	TotalKopecks int64 `json:"total_kopecks"`
-}
+type Result = model.Result
 
 func Compute(ctx context.Context, dataset string) (Result, error) {
 	if dataset != "orders-v1" {

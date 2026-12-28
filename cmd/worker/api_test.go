@@ -59,6 +59,58 @@ func TestRedeliveryWhileWorkerUpdatesTask(t *testing.T) {
 	}
 }
 
+func TestPendingLimitPreservesRedelivery(t *testing.T) {
+	ctx, db, _ := testDB(t)
+	api := httpapi.HandlerWithLimit(db, 1)
+	post := func(id, version string) *httptest.ResponseRecorder {
+		payload := fmt.Sprintf(`{"id":"%s","dataset_id":"orders-demo","dataset_version":"%s"}`, id, version)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(payload)))
+		return w
+	}
+	ids := []string{"00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"}
+	replies := make(chan *httptest.ResponseRecorder, len(ids))
+	start := make(chan struct{})
+	for _, id := range ids {
+		go func() { <-start; replies <- post(id, "v1") }()
+	}
+	close(start)
+	var accepted string
+	for range ids {
+		w := <-replies
+		switch w.Code {
+		case http.StatusCreated:
+			if accepted != "" {
+				t.Fatal("two tasks admitted into one slot")
+			}
+			accepted = strings.TrimPrefix(w.Header().Get("Location"), "/tasks/")
+		case http.StatusTooManyRequests:
+			if w.Header().Get("Retry-After") == "" {
+				t.Error("missing retry hint")
+			}
+		default:
+			t.Errorf("unexpected response %d: %s", w.Code, w.Body)
+		}
+	}
+	if accepted == "" || post(accepted, "v1").Code != http.StatusOK || post(accepted, "v2").Code != http.StatusConflict {
+		t.Fatal("redelivery or conflict broken at capacity")
+	}
+	other := ids[0]
+	if accepted == other {
+		other = ids[1]
+	}
+	task, err := queue.Claim(ctx, db, "busy", queue.DefaultLease)
+	if err != nil || task == nil || task.ID != accepted || post(other, "v1").Code != http.StatusTooManyRequests {
+		t.Fatalf("running task did not retain slot: %+v %v", task, err)
+	}
+	if err := worker.Process(ctx, db, *task, queue.DefaultLease, orders.Compute); err != nil {
+		t.Fatal(err)
+	}
+	if post(other, "v1").Code != http.StatusCreated {
+		t.Fatal("completion did not release slot")
+	}
+}
+
 func TestTaskAPI(t *testing.T) {
 	ctx, db, dsn := testDB(t)
 	t.Setenv("DATABASE_URL", dsn)

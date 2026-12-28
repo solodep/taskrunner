@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/orders"
+	"taskrunner/internal/model"
 )
 
 const DatasetID = "orders-demo"
@@ -17,15 +17,16 @@ const DatasetVersion = "v1"
 
 var ErrInputConflict = errors.New("task id input conflict")
 var ErrUnknownDataset = errors.New("unknown dataset")
+var ErrQueueFull = errors.New("pending task limit reached")
 
 type Snapshot struct {
-	ID             string         `json:"id"`
-	DatasetID      string         `json:"dataset_id"`
-	DatasetVersion string         `json:"dataset_version"`
-	Status         string         `json:"status"`
-	Attempt        int            `json:"attempt"`
-	Result         *orders.Result `json:"result,omitempty"`
-	Failure        *string        `json:"failure,omitempty"`
+	ID             string        `json:"id"`
+	DatasetID      string        `json:"dataset_id"`
+	DatasetVersion string        `json:"dataset_version"`
+	Status         string        `json:"status"`
+	Attempt        int           `json:"attempt"`
+	Result         *model.Result `json:"result,omitempty"`
+	Failure        *string       `json:"failure,omitempty"`
 }
 
 type rowReader interface {
@@ -75,15 +76,19 @@ func Lookup(ctx context.Context, db rowReader, id string) (Snapshot, error) {
 	// В текущей схеме поддерживается только orders-v1.
 	s.DatasetID, s.DatasetVersion = DatasetID, DatasetVersion
 	if count != nil {
-		s.Result = &orders.Result{Count: *count, TotalKopecks: *total}
+		s.Result = &model.Result{Count: *count, TotalKopecks: *total}
 	}
 	return s, nil
 }
 
 func Submit(ctx context.Context, db *pgxpool.Pool, id, dataset, version string) (Snapshot, bool, error) {
+	return SubmitWithLimit(ctx, db, id, dataset, version, 0)
+}
+
+func SubmitWithLimit(ctx context.Context, db *pgxpool.Pool, id, dataset, version string, maxPending int) (Snapshot, bool, error) {
 	const maxAttempts = 6
 	for attempt := 1; ; attempt++ {
-		s, created, err := submitOnce(ctx, db, id, dataset, version)
+		s, created, err := submitOnce(ctx, db, id, dataset, version, maxPending)
 		var server *pgconn.PgError
 		if attempt == maxAttempts || !errors.As(err, &server) || server.Code != "40001" {
 			return s, created, err
@@ -98,8 +103,33 @@ func Submit(ctx context.Context, db *pgxpool.Pool, id, dataset, version string) 
 	}
 }
 
-func submitOnce(ctx context.Context, db *pgxpool.Pool, id, dataset, version string) (Snapshot, bool, error) {
-	// Сначала пробуем прочитать уже существующую задачу без транзакции записи.
+func submitOnce(ctx context.Context, db *pgxpool.Pool, id, dataset, version string, maxPending int) (Snapshot, bool, error) {
+	if maxPending == 0 {
+		return submitTask(ctx, db, id, dataset, version, 0)
+	}
+	if maxPending < 0 {
+		return Snapshot{}, false, errors.New("negative pending task limit")
+	}
+	// Экземпляры API с лимитом проверяют свободное место по очереди. В READ COMMITTED
+	// запрос после блокировки видит вставку предыдущего клиента. Воркеры не блокируются.
+	var s Snapshot
+	var created bool
+	err := runQueueTx(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock('tasks'::regclass::oid::bigint)"); err != nil {
+			return err
+		}
+		var err error
+		s, created, err = submitTask(ctx, tx, id, dataset, version, maxPending)
+		return err
+	})
+	if err != nil {
+		return Snapshot{}, false, err
+	}
+	return s, created, nil
+}
+
+func submitTask(ctx context.Context, db rowReader, id, dataset, version string, maxPending int) (Snapshot, bool, error) {
+	// Повторная доставка существующего UUID не расходует место в очереди.
 	s, err := Lookup(ctx, db, id)
 	if err == nil {
 		if dataset != s.DatasetID || version != s.DatasetVersion {
@@ -112,6 +142,17 @@ func submitOnce(ctx context.Context, db *pgxpool.Pool, id, dataset, version stri
 	}
 	if dataset != DatasetID || version != DatasetVersion {
 		return Snapshot{}, false, ErrUnknownDataset
+	}
+	if maxPending > 0 {
+		var full bool
+		err := db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM tasks
+			WHERE status IN ('queued','running') OFFSET $1)`, maxPending-1).Scan(&full)
+		if err != nil {
+			return Snapshot{}, false, err
+		}
+		if full {
+			return Snapshot{}, false, ErrQueueFull
+		}
 	}
 
 	// Задача и событие created пишутся одним запросом; при гонке с другим POST делаем повторный Lookup.

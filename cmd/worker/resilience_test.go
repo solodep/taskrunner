@@ -292,8 +292,85 @@ func TestInterruptedComputationCanBeReclaimed(t *testing.T) {
 	}
 }
 
+func TestWorkerTimeoutAllowsRetry(t *testing.T) {
+	ctx, db, dsn := testDB(t)
+	t.Setenv("DATABASE_URL", dsn)
+	id := insertTestTask(t, ctx, db, 2)
+	opts := worker.Options{Once: true, Lease: 900 * time.Millisecond, PollInterval: 20 * time.Millisecond, TaskTimeout: 500 * time.Millisecond}
+	late := func(job context.Context, _ string) (orders.Result, error) {
+		<-job.Done()
+		return orders.Result{Count: 1}, nil
+	}
+	if err := worker.RunWithOptions(ctx, opts, late); !errors.Is(err, worker.ErrTaskTimeout) {
+		t.Fatalf("one-shot timeout: %v", err)
+	}
+	var retryable bool
+	err := db.QueryRow(ctx, `SELECT status='running' AND attempt=1 AND NOT EXISTS(SELECT FROM results)
+		AND EXISTS(SELECT FROM task_events WHERE event_type='renewed') FROM tasks WHERE id=$1`, id).Scan(&retryable)
+	if err != nil || !retryable {
+		t.Fatalf("timeout must leave task retryable: %v %v", retryable, err)
+	}
+	// Дожидаемся реального истечения срока и проверяем повторный захват.
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for {
+		next, err := queue.Claim(wait, db, "replacement", queue.DefaultLease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next != nil {
+			if next.ID != id || next.Attempt != 2 {
+				t.Fatalf("replacement: %+v", next)
+			}
+			if err := worker.Process(ctx, db, *next, queue.DefaultLease, orders.Compute); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var ok bool
+	err = db.QueryRow(ctx, "SELECT accepted_attempt=2 AND order_count=3 AND total_kopecks=12500 FROM results WHERE task_id=$1", id).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatalf("accepted replacement: %v %v", ok, err)
+	}
+}
+
+func TestTimeoutDoesNotStopDaemon(t *testing.T) {
+	ctx, db, dsn := testDB(t)
+	t.Setenv("DATABASE_URL", dsn)
+	id := insertTestTask(t, ctx, db, 1)
+	opts := worker.Options{Lease: 500 * time.Millisecond, PollInterval: 20 * time.Millisecond, TaskTimeout: 75 * time.Millisecond}
+	run, stop := context.WithTimeout(ctx, 4*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.RunWithOptions(run, opts, func(job context.Context, _ string) (orders.Result, error) {
+			<-job.Done()
+			return orders.Result{}, job.Err()
+		})
+	}()
+	defer func() {
+		stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	for {
+		var ok bool
+		err := db.QueryRow(run, `SELECT status='failed' AND attempt=1 AND NOT EXISTS(SELECT FROM results)
+			AND EXISTS(SELECT FROM worker_heartbeats WHERE expires_at>now()) FROM tasks WHERE id=$1`, id).Scan(&ok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func TestReadinessRequiresDatabase(t *testing.T) {
-	_, db, _ := testDB(t)
+	ctx, db, _ := testDB(t)
 	api := httpapi.Handler(db)
 	check := func(path string, want int) {
 		t.Helper()
@@ -305,7 +382,24 @@ func TestReadinessRequiresDatabase(t *testing.T) {
 	}
 
 	check("/readyz", http.StatusOK)
+	check("/workersz", http.StatusServiceUnavailable)
+	applyMigrations(t, ctx, db, "006_worker_activity.sql")
+	insertTestTask(t, ctx, db, 2)
+	if err := queue.RecordActivity(ctx, db, "a", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	check("/workersz", http.StatusOK)
+	if _, err := db.Exec(ctx, "UPDATE worker_heartbeats SET expires_at=now()"); err != nil {
+		t.Fatal(err)
+	}
+	check("/workersz", http.StatusServiceUnavailable)
+	check("/readyz", http.StatusOK)
+	a, err := queue.ReadActivity(ctx, db)
+	if err != nil || a.SchemaVersion != 6 || a.ActiveWorkers != 0 || a.Queued != 1 || a.Running != 0 || a.OldestQueuedSeconds < 0 {
+		t.Fatalf("activity=%+v err=%v", a, err)
+	}
 	db.Close()
+	check("/workersz", http.StatusServiceUnavailable)
 	check("/readyz", http.StatusServiceUnavailable)
 	check("/healthz", http.StatusOK)
 }

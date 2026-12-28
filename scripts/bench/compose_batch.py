@@ -94,6 +94,10 @@ def stored_results():
     ).splitlines()
 
 
+def stored_events():
+    return sql("SELECT row_to_json(e)::text FROM task_events e ORDER BY event_id").splitlines()
+
+
 def post(task_id):
     body = json.dumps({"id": task_id, "dataset_id": "orders-demo", "dataset_version": "v1"}).encode()
     code, task = fetch("/tasks", body)
@@ -166,6 +170,8 @@ try:
     )
 
     dbid = compose("ps", "-q", "db")
+    events_before = stored_events()
+    require(len(events_before) >= 3 * len(task_ids), "incomplete task event log")
     compose("stop")
     status = subprocess.check_output(
         ["docker", "inspect", dbid, "--format", "{{.State.ExitCode}}"], text=True
@@ -181,9 +187,13 @@ try:
     require(fetch("/tasks/" + task_ids[-1]) == (200, snapshot), "snapshot changed after restart")
     after_restart = stored_results()
     require(after_restart == before_restart, "db rows changed after restart")
+    events_after = stored_events()
+    require(events_after == events_before, "task events changed after restart")
 
     report.update(
         db_exit_code=int(status),
+        events_after_restart=len(events_after),
+        same_events_after_restart=True,
         results_after_restart=len(after_restart),
         same_snapshot_after_restart=True,
         all_results_match_after_restart=True,

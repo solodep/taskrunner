@@ -112,8 +112,8 @@ Check 'migrations'
 Initialize-DatabaseSecret
 K apply -f "$PSScriptRoot/db.yaml"
 K rollout status deploy/db --timeout=180s
-# Скрипты из initdb.d запускаются только на пустом PVC, поэтому идемпотентные 004/005 докатываем явно.
-foreach ($mig in '004_claim_fifo.sql', '005_indexes_and_checks.sql') {
+# Скрипты из initdb.d запускаются только на пустом PVC.
+foreach ($mig in '004_claim_fifo.sql', '005_indexes_and_checks.sql', '006_worker_activity.sql') {
     Get-Content -Raw "$root/migrations/$mig" | kubectl --kubeconfig $Kubeconfig --context $ctx -n coursework exec -i deploy/db -- psql -X -v ON_ERROR_STOP=1 -U runner -d tasks -f -
     Check "migration $mig"
 }

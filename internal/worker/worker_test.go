@@ -3,6 +3,8 @@ package worker
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -33,6 +35,16 @@ func TestNextRetryAtSpacesDelayedRetries(t *testing.T) {
 
 func TestRunWithPollIntervalRejectsInvalidArguments(t *testing.T) {
 	noop := func(context.Context, string) (orders.Result, error) { return orders.Result{}, nil }
+	opts := Options{Lease: time.Second, TaskTimeout: time.Minute, PollInterval: DefaultPollInterval, MaxPollInterval: time.Millisecond}
+	if err := RunWithOptions(context.Background(), opts, noop); err == nil {
+		t.Fatal("poll limit shorter than initial interval accepted")
+	}
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		opts := Options{Lease: time.Second, PollInterval: DefaultPollInterval, TaskTimeout: timeout}
+		if err := RunWithOptions(context.Background(), opts, noop); err == nil {
+			t.Fatalf("invalid task timeout accepted: %s", timeout)
+		}
+	}
 	if err := RunWithPollInterval(context.Background(), true, 0, DefaultPollInterval, noop); err == nil {
 		t.Fatal("zero lease accepted")
 	}
@@ -63,6 +75,47 @@ func TestRunWithPollIntervalRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestComputationIgnoresCancellation(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	done := make(chan error, 1)
+	go func() {
+		opts := Options{Lease: time.Minute, TaskTimeout: 40 * time.Millisecond}
+		done <- process(context.Background(), nil, queue.Task{}, opts, func(context.Context, string) (orders.Result, error) {
+			<-release
+			return orders.Result{}, nil
+		}, nil)
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errComputeStuck) || !errors.Is(err, ErrTaskTimeout) {
+			t.Fatalf("unresponsive compute: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker blocked by unresponsive compute")
+	}
+}
+
+func TestWorkerProbes(t *testing.T) {
+	m := newActivityMonitor(Options{Lease: time.Second, PollInterval: DefaultPollInterval})
+	h := m.probes()
+	check := func(path string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: got %d want %d", path, w.Code, want)
+		}
+	}
+	check("/readyz", 503)
+	m.record()
+	check("/readyz", 200)
+	stale := time.Now().Add(-m.ttl)
+	m.last.Store(&stale)
+	check("/readyz", 503)
+	check("/healthz", 200)
+}
+
 func TestProcessWithGraceCancelsAfterDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	started := make(chan struct{})
@@ -74,7 +127,8 @@ func TestProcessWithGraceCancelsAfterDeadline(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- processWithGrace(ctx, false, 60*time.Millisecond, nil, queue.Task{}, time.Second, compute)
+		opts := Options{Lease: time.Second, ShutdownGrace: 60 * time.Millisecond, TaskTimeout: time.Minute}
+		done <- processWithGrace(ctx, nil, queue.Task{}, opts, compute, nil)
 	}()
 
 	<-started

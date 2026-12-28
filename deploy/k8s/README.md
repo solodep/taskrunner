@@ -16,7 +16,7 @@ $trace = Join-Path $runs.FullName ("k8s-demo-" + (Get-Date -Format 'yyyyMMdd-HHm
 
 При уже собранном образе `coursework-taskrunner:local` и локальном `postgres:16-alpine` можно добавить `-UseLocalImages`.
 
-`install.ps1` загружает образы в узел `kind`, настраивает подключение к PostgreSQL, применяет миграции и разворачивает API с тремя воркерами.
+`install.ps1` загружает образы в узел `kind`, настраивает подключение к PostgreSQL, применяет миграции (`004`-`006` докатываются явно на уже существующем PVC) и разворачивает API с тремя воркерами. Каждый Pod воркера открывает HTTP-пробы `/healthz` и `/readyz` на порту `8081` (`-health-addr :8081`).
 
 При первой установке на пустой стенд скрипт создает Secret `taskrunner-db-secret`. Пароль можно задать через `-DbPassword` или `TASKRUNNER_DB_PASSWORD`. По умолчанию скрипт генерирует случайный пароль.
 
