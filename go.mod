@@ -1,4 +1,4 @@
-module taskrunner
+module github.com/solodep/taskrunner
 
 go 1.26.0
 

@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/model"
-	"taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/model"
+	"github.com/solodep/taskrunner/internal/queue"
 )
 
 // Пауза между опросами пустой очереди по умолчанию.

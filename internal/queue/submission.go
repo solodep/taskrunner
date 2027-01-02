@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/model"
+	"github.com/solodep/taskrunner/internal/model"
 )
 
 const DatasetID = "orders-demo"

@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/httpapi"
-	"taskrunner/internal/orders"
-	"taskrunner/internal/queue"
-	"taskrunner/internal/worker"
+	"github.com/solodep/taskrunner/internal/httpapi"
+	"github.com/solodep/taskrunner/internal/orders"
+	"github.com/solodep/taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/worker"
 )
 
 func TestRedeliveryWhileWorkerUpdatesTask(t *testing.T) {

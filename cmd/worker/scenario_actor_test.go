@@ -14,8 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/orders"
-	"taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/orders"
+	"github.com/solodep/taskrunner/internal/queue"
 )
 
 // Родитель задает порядок команд через stdin, у каждого дочернего процесса свой пул к БД.

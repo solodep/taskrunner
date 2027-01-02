@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/httpapi"
-	"taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/httpapi"
+	"github.com/solodep/taskrunner/internal/queue"
 )
 
 func TestSubmissionValidation(t *testing.T) {

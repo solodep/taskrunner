@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: tasks
+          POSTGRES_USER: runner
+          POSTGRES_PASSWORD: ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U runner -d tasks"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependencies and vet
+        run: |
+          go mod verify
+          go vet ./...
+
+      - name: Run unit and integration tests with race detector
+        env:
+          CGO_ENABLED: 1
+          TEST_DATABASE_URL: postgres://runner:ci_password@127.0.0.1:5432/tasks?sslmode=disable
+        run: go test -race -count=1 -shuffle=on -timeout=10m ./...
+
+      - name: Build Docker image
+        run: docker build -t taskrunner:ci .

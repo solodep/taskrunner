@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"taskrunner/internal/httpapi"
-	"taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/httpapi"
+	"github.com/solodep/taskrunner/internal/queue"
 )
 
 func main() {

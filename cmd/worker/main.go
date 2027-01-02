@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"time"
 
-	"taskrunner/internal/orders"
-	"taskrunner/internal/queue"
-	"taskrunner/internal/worker"
+	"github.com/solodep/taskrunner/internal/orders"
+	"github.com/solodep/taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/worker"
 )
 
 func main() {

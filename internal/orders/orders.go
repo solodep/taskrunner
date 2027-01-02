@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"taskrunner/internal/model"
+	"github.com/solodep/taskrunner/internal/model"
 )
 
 //go:embed orders-v1.csv

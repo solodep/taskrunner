@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"taskrunner/internal/model"
+	"github.com/solodep/taskrunner/internal/model"
 )
 
 // Сохраняем event_id и решение отказа между повторами при обрыве COMMIT.

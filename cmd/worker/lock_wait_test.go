@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"taskrunner/internal/orders"
-	"taskrunner/internal/queue"
-	"taskrunner/internal/worker"
+	"github.com/solodep/taskrunner/internal/orders"
+	"github.com/solodep/taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/worker"
 )
 
 // testDB выставляет имя тестовой схемы в application_name каждого соединения.

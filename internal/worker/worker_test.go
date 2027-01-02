@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"taskrunner/internal/orders"
-	"taskrunner/internal/queue"
+	"github.com/solodep/taskrunner/internal/orders"
+	"github.com/solodep/taskrunner/internal/queue"
 )
 
 func TestNextRetryAtSpacesDelayedRetries(t *testing.T) {
