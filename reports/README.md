@@ -15,3 +15,5 @@
 ## Как читать CSV
 
 В [fault-matrix.csv](fault-matrix/fault-matrix.csv) столбец `outcome` показывает исход сценария, `observed_tasks` - число попыток, результатов и событий в БД. В [comparison.csv](comparison/comparison.csv) `check=PASS` означает совпадение с ожидаемым поведением режима; ошибки базовой очереди отражены в столбцах `stuck` и `stale_accepts`.
+
+Сохраненные файлы [comparison.csv](comparison/comparison.csv) и [compose-batch.json](benchmarks/compose-batch.json) относятся к базовой серии замеров; новые прогоны по командам из [методики испытаний](../docs/testing.md) дополнительно записывают столбцы `recovered_within_1500ms`, `recovered_within_5s` и сверку журнала `task_events` после перезапуска БД.
